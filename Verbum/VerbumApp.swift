@@ -10,8 +10,8 @@ struct VerbumApp: App {
         WindowGroup {
             RootThemedView()
                 .environmentObject(seasonalState)
-                .task {
-                    // Seed Bible data on app startup for offline availability
+                .task(priority: .utility) {
+                    // Seed Bible data off the main thread on app startup for offline availability
                     await bibleRepository.ensureSeeded()
                 }
         }

@@ -32,7 +32,16 @@ struct MultiScriptureRef {
 
 struct InReaderNav {
     let chapter: Int
-    let verse: Int?
+    let verseStart: Int?
+    let verseEnd: Int?
+
+    var verse: Int? { verseStart }
+
+    var verseSet: Set<Int> {
+        guard let start = verseStart else { return [] }
+        let end = max(start, verseEnd ?? start)
+        return Set(start...end)
+    }
 }
 
 // MARK: - SearchBibleUseCase
@@ -107,39 +116,78 @@ final class SearchBibleUseCase {
 
     /// Parse an in-reader jump shorthand (used while a book is open).
     ///
-    /// - `"16"`    → verse 16 of `currentChapter`
-    /// - `"3:16"`  → chapter 3, verse 16
-    /// - `"3 16"`  → chapter 3, verse 16
+    /// - `"16"`       → verse 16 of `currentChapter`
+    /// - `"16-20"`    → verses 16–20 of `currentChapter`
+    /// - `"3:16"`     → chapter 3, verse 16
+    /// - `"3:16-20"`  → chapter 3, verses 16–20
+    /// - `"3 16"`     → chapter 3, verse 16
     func parseInReaderShorthand(query: String, currentChapter: Int) -> InReaderNav? {
-        let s = query.trimmingCharacters(in: .whitespaces)
-        // Plain verse number.
+        let s = query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"(\d+)[a-zA-Z]+"#, with: "$1", options: .regularExpression)
+
+        // Plain verse number ("16")
         if let v = Int(s), v >= 1 {
-            return InReaderNav(chapter: currentChapter, verse: v)
+            return InReaderNav(chapter: currentChapter, verseStart: v, verseEnd: v)
         }
-        // chapter:verse, chapter.verse, or "chapter verse".
-        guard let _ = s.range(of: #"^(\d+)\s*[:\s.]\s*(\d+)$"#, options: .regularExpression) else {
+
+        // Plain verse range in current chapter ("16-20" or "16–20")
+        if let regex = try? NSRegularExpression(pattern: #"^(\d+)\s*[-–—]\s*(\d+)$"#),
+           let m = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+           let r1 = Range(m.range(at: 1), in: s), let r2 = Range(m.range(at: 2), in: s),
+           let start = Int(s[r1]), let end = Int(s[r2]), start >= 1 {
+            return InReaderNav(chapter: currentChapter, verseStart: start, verseEnd: max(start, end))
+        }
+
+        // Chapter + verse or chapter + verse range ("3:16", "3:16-20", "3.16", "3 16")
+        let pattern = #"^(\d+)\s*[:\s.]\s*(\d+)(?:\s*[-–—]\s*(\d+))?$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let m = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+              let chRange = Range(m.range(at: 1), in: s),
+              let vStartRange = Range(m.range(at: 2), in: s),
+              let ch = Int(s[chRange]),
+              let vStart = Int(s[vStartRange]) else {
             return nil
         }
-        let parts = s.components(separatedBy: CharacterSet(charactersIn: ":. ")).filter { !$0.isEmpty }
-        guard parts.count >= 2, let ch = Int(parts[0]), let v = Int(parts[1]) else { return nil }
-        return InReaderNav(chapter: ch, verse: v)
+
+        let vEnd: Int
+        if m.range(at: 3).location != NSNotFound,
+           let vEndRange = Range(m.range(at: 3), in: s),
+           let parsedEnd = Int(s[vEndRange]) {
+            vEnd = max(vStart, parsedEnd)
+        } else {
+            vEnd = vStart
+        }
+
+        return InReaderNav(chapter: ch, verseStart: vStart, verseEnd: vEnd)
     }
 
     // MARK: - Reference parsing
 
+    /// Parses comma-separated or multi-segment references, including lectionary continuation segments
+    /// like `"Num 24:2-7, 15-17a"`, `"Ps 25:4-5ab, 6, 7bc, 8-9"`, or `"John 1:1-5, John 3:16-18"`.
     func parseMultiReference(_ input: String) -> MultiScriptureRef? {
-        let s = input
-            .trimmingCharacters(in: .whitespaces)
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-
-        // Split by comma to get individual references
-        let parts = s.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        let normalized = Self.normalizeReferenceInput(input)
+        let parts = normalized.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         guard parts.count > 1 else { return nil }
 
         var refs: [ScriptureRef] = []
-        for part in parts {
-            if let ref = parseReference(part) {
-                refs.append(ref)
+        var lastBook: String?
+        var lastChapter: Int?
+
+        for part in parts where !part.isEmpty {
+            if let full = parseReference(part) {
+                refs.append(full)
+                lastBook = full.book
+                lastChapter = full.chapter
+            } else if let book = lastBook, let chapter = lastChapter,
+                      let continuation = parseVerseSegment(part) {
+                refs.append(ScriptureRef(
+                    book: book,
+                    chapter: chapter,
+                    verseStart: continuation.start,
+                    verseEnd: continuation.end
+                ))
             }
         }
 
@@ -147,23 +195,22 @@ final class SearchBibleUseCase {
     }
 
     func parseReference(_ input: String) -> ScriptureRef? {
-        let s = input
-            .trimmingCharacters(in: .whitespaces)
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        let s = Self.normalizeReferenceInput(input)
 
-        // Group 1 = book  : optional leading digit + letters (+ optional second word, e.g. "Song of")
+        // Group 1 = book  : optional leading digit + letters (+ optional second/third word, e.g. "Song of Songs")
         // Group 2 = chapter: digits, may be glued to letters ("Genesis1")
         // Group 3 = verse  : optional, separated by ':', ' ', or '.'
-        // Group 4 = end    : optional verse-range end after '-' or '–'
+        // Group 4 = end    : optional verse-range end after '-', '–', or '—'
         let pattern =
-            #"^(\d?\s*[A-Za-z]+(?:\s+[A-Za-z]+)?)\s*(\d+)(?:[\s:.]\s*(\d+)(?:\s*[-–]\s*(\d+))?)?$"#
+            #"^(\d?\s*[A-Za-z]+(?:\s+[A-Za-z]+){0,2})\s*(\d+)(?:[\s:.]\s*(\d+)(?:\s*[-–—]\s*(\d+))?)?$"#
 
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let nsRange = NSRange(s.startIndex..., in: s)
         guard let m = regex.firstMatch(in: s, range: nsRange) else { return nil }
 
         func capture(_ i: Int) -> String? {
-            guard let r = Range(m.range(at: i), in: s) else { return nil }
+            guard m.range(at: i).location != NSNotFound,
+                  let r = Range(m.range(at: i), in: s) else { return nil }
             let v = String(s[r]).trimmingCharacters(in: .whitespaces)
             return v.isEmpty ? nil : v
         }
@@ -182,6 +229,35 @@ final class SearchBibleUseCase {
             verseStart: verseStart,
             verseEnd: verseEnd ?? verseStart
         )
+    }
+
+    /// Parses a standalone verse or verse-range continuation segment such as `"6"` or `"15-17"`.
+    private func parseVerseSegment(_ segment: String) -> (start: Int, end: Int)? {
+        let clean = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let single = Int(clean), single >= 1 {
+            return (single, single)
+        }
+        guard let regex = try? NSRegularExpression(pattern: #"^(\d+)\s*[-–—]\s*(\d+)$"#),
+              let m = regex.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
+              let r1 = Range(m.range(at: 1), in: clean),
+              let r2 = Range(m.range(at: 2), in: clean),
+              let start = Int(clean[r1]),
+              let end = Int(clean[r2]),
+              start >= 1 else {
+            return nil
+        }
+        return (start, max(start, end))
+    }
+
+    /// Normalizes whitespace, removes parenthesized psalm numbers (e.g. `25(24)`),
+    /// and strips verse subdivision letters (e.g. `1b`, `17a`, `5ab`).
+    private static func normalizeReferenceInput(_ input: String) -> String {
+        input
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"\(\d+\)"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(\d+)[a-zA-Z]+"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
     }
 
     // MARK: - Fuzzy book name resolution

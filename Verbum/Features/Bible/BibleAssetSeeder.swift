@@ -1,7 +1,7 @@
 import Foundation
 import SwiftData
 
-// MARK: - Codable structures for JSON parsing
+// MARK: - Codable structures for bundled JSON fallback
 
 private struct BibleBookJSON: Codable {
     let id: Int
@@ -18,32 +18,61 @@ private struct BibleFileJSON: Codable {
 
 // MARK: - BibleAssetSeeder
 
-/// Seeds the SwiftData store with the complete Douay-Rheims (Challoner revision) Bible on first launch.
-/// Checks `BIBLE_SEED_VERSION` in UserDefaults; re-seeds when the bundled data version bumps.
+/// Seeds the SwiftData store with the complete Douay-Rheims (Challoner revision) Bible on first launch
+/// using a 2-stage background pipeline:
+/// 1. Fast stage (`seed()`): seeds all 73 books + 37,000+ verses (preferring bundled `DRC.csv` with
+///    automatic fallback to the 7 bundled JSON files), verifying actual persisted verse count so an
+///    empty store always self-heals.
+/// 2. Deferred background stage: seeds cross-references in batches at `.background` priority without
+///    ever blocking Bible reading or search.
 actor BibleAssetSeeder {
 
-    static let currentVersion = 2025
+    static let currentVersion = 2026
     private static let versionKey = "BIBLE_SEED_VERSION"
+    private static let xrefVersionKey = "BIBLE_XREF_SEED_VERSION"
     private static let onlineDataHashKey = "BIBLE_ONLINE_DATA_HASH"
+    private static let batchSaveSize = 2_500
 
-    // File names bundled in Verbum/Resources/Bible/
-    private let modelContext: ModelContext
-    private var hasSeeded = false
+    private static let bundledJSONFiles: [String] = [
+        "nt_gospels",
+        "nt_acts_epistles",
+        "nt_catholic_rev",
+        "ot_law",
+        "ot_history",
+        "ot_wisdom",
+        "ot_prophets",
+    ]
 
-    init(modelContext: ModelContext) {
-        self.modelContext = modelContext
+    private let modelContainer: ModelContainer
+    private var hasSeededVerses = false
+    private var activeVerseSeedTask: Task<Void, Never>?
+    private var activeXrefSeedTask: Task<Void, Never>?
+
+    init(modelContainer: ModelContainer) {
+        self.modelContainer = modelContainer
     }
 
-    /// Idempotent — safe to call on every launch; only seeds when version changes.
+    /// Ensures books & verses are seeded and ready to read, then launches cross-reference seeding
+    /// asynchronously in the background. Safe to call concurrently from multiple views.
     func seed() async {
-        guard !hasSeeded else { return }
-        let stored = UserDefaults.standard.integer(forKey: Self.versionKey)
-        guard stored < Self.currentVersion else {
-            hasSeeded = true
-            return
+        if !hasSeededVerses {
+            if let activeVerseSeedTask {
+                await activeVerseSeedTask.value
+            } else {
+                let needsVerses = shouldSeedVerses()
+                if needsVerses {
+                    let task = Task(priority: .userInitiated) {
+                        await self.performVerseSeed()
+                    }
+                    activeVerseSeedTask = task
+                    await task.value
+                    activeVerseSeedTask = nil
+                }
+                hasSeededVerses = true
+            }
         }
-        await performSeed()
-        hasSeeded = true
+
+        scheduleCrossReferenceSeedIfNeeded()
     }
 
     func refreshDrcFromOnline() async throws -> Int {
@@ -51,76 +80,85 @@ actor BibleAssetSeeder {
         let (data, response) = try await URLSession.shared.data(from: url)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         guard let csv = String(data: data, encoding: .utf8) else { throw URLError(.cannotDecodeContentData) }
-        
-        // Check if data has changed by comparing hash
+
         let newDataHash = csv.hash
         let storedHash = UserDefaults.standard.string(forKey: Self.onlineDataHashKey)
         if storedHash == String(newDataHash) {
-            // Data hasn't changed, skip refresh
             return 0
         }
-        
+
         let books = BibleRepository.allBooks
+        let bookIDs = Dictionary(uniqueKeysWithValues: books.map { ($0.abbreviation, $0.id) })
         let rows = csvRows(csv)
         guard rows.count > 30_000 else { throw URLError(.cannotParseResponse) }
-        
-        // Parse all new verses into memory first
+
         var newVerses: [(bookId: Int, chapter: Int, verse: Int, text: String)] = []
+        newVerses.reserveCapacity(rows.count)
         let sourceNames = Self.sourceBookNames
-        for row in csvRows(csv).dropFirst() {
+        for row in rows.dropFirst() {
             guard row.count >= 4,
                   let abbreviation = sourceNames[row[0].trimmingCharacters(in: .whitespacesAndNewlines)],
-                  let bookId = books.first(where: { $0.abbreviation == abbreviation })?.id,
+                  let bookId = bookIDs[abbreviation],
                   let chapter = Int(row[1]),
-                  let verse = Int(row[2]),
-                  !row[3].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            let text = row[3].replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+                  let verse = Int(row[2]) else { continue }
+            let text = normalizeWhitespace(row[3])
+            guard !text.isEmpty else { continue }
             newVerses.append((bookId, chapter, verse, text))
         }
-        
-        // Update verses in place to avoid empty database window
-        // First, fetch all existing verses
+
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+
         let existingDescriptor = FetchDescriptor<BibleVerseEntity>()
-        let existingVerses = (try? modelContext.fetch(existingDescriptor)) ?? []
+        let existingVerses = (try? context.fetch(existingDescriptor)) ?? []
         let existingMap = Dictionary(uniqueKeysWithValues: existingVerses.map { (key: "\($0.bookId)_\($0.chapter)_\($0.verse)", value: $0) })
-        
-        // Update existing or insert new verses
+
         for verse in newVerses {
             let key = "\(verse.bookId)_\(verse.chapter)_\(verse.verse)"
             if let existing = existingMap[key] {
                 existing.text = verse.text
             } else {
-                modelContext.insert(BibleVerseEntity(bookId: verse.bookId, chapter: verse.chapter, verse: verse.verse, text: verse.text))
+                context.insert(BibleVerseEntity(bookId: verse.bookId, chapter: verse.chapter, verse: verse.verse, text: verse.text))
             }
         }
-        
-        // Delete verses that no longer exist in new data
+
         let newKeys = Set(newVerses.map { "\($0.bookId)_\($0.chapter)_\($0.verse)" })
-        for (key, entity) in existingMap {
-            if !newKeys.contains(key) {
-                modelContext.delete(entity)
-            }
+        for (key, entity) in existingMap where !newKeys.contains(key) {
+            context.delete(entity)
         }
-        
-        try modelContext.save()
-        
-        // Store the new hash
+
+        try context.save()
         UserDefaults.standard.set(String(newDataHash), forKey: Self.onlineDataHashKey)
-        
-        return rows.count - 1
+        UserDefaults.standard.set(Self.currentVersion, forKey: Self.versionKey)
+
+        return newVerses.count
     }
 
-    // MARK: - Private
+    // MARK: - Stage 1: Books + Verses (Fast)
 
-    private func performSeed() async {
-        // Clear existing data
-        try? modelContext.delete(model: BibleBookEntity.self)
-        try? modelContext.delete(model: BibleVerseEntity.self)
-        try? modelContext.delete(model: BibleCrossReferenceEntity.self)
+    private func shouldSeedVerses() -> Bool {
+        let stored = UserDefaults.standard.integer(forKey: Self.versionKey)
+        if stored < Self.currentVersion { return true }
+
+        // Self-heal if version key was bumped previously while zero verses were persisted
+        let context = ModelContext(modelContainer)
+        let verseCount = (try? context.fetchCount(FetchDescriptor<BibleVerseEntity>())) ?? 0
+        return verseCount < 1_000
+    }
+
+    private func performVerseSeed() async {
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+
+        try? context.delete(model: BibleBookEntity.self)
+        try? context.delete(model: BibleVerseEntity.self)
+        try? context.save()
 
         let books = BibleRepository.allBooks
+        let bookIDs = Dictionary(uniqueKeysWithValues: books.map { ($0.abbreviation, $0.id) })
+
         for book in books {
-            modelContext.insert(BibleBookEntity(
+            context.insert(BibleBookEntity(
                 id: book.id,
                 name: book.name,
                 abbreviation: book.abbreviation,
@@ -129,46 +167,176 @@ actor BibleAssetSeeder {
                 orderIndex: book.id
             ))
         }
+        try? context.save()
+        await Task.yield()
 
-        if let csvURL = Bundle.main.url(forResource: "DRC", withExtension: "csv", subdirectory: "Bible/scrollmapper"),
+        var insertedCount = 0
+
+        if let csvURL = Bundle.main.url(forResource: "DRC", withExtension: "csv")
+            ?? Bundle.main.url(forResource: "DRC", withExtension: "csv", subdirectory: "Bible/scrollmapper"),
            let csv = try? String(contentsOf: csvURL, encoding: .utf8) {
-            seedVerses(from: csv, books: books)
+            insertedCount = await seedVersesFromCSV(csv, bookIDs: bookIDs, in: context)
         }
 
-        if let referencesURL = Bundle.main.url(forResource: "cross_references", withExtension: "txt", subdirectory: "Bible/scrollmapper"),
-           let references = try? String(contentsOf: referencesURL, encoding: .utf8) {
-            seedCrossReferences(from: references, books: books)
+        // Automatic fallback to bundled JSON volumes if DRC.csv wasn't present or yielded 0 rows
+        if insertedCount == 0 {
+            insertedCount = await seedVersesFromJSON(in: context)
         }
 
-        try? modelContext.save()
+        try? context.save()
 
-        UserDefaults.standard.set(Self.currentVersion, forKey: Self.versionKey)
+        // Only mark seeded when verses were actually persisted
+        if insertedCount > 0 {
+            UserDefaults.standard.set(Self.currentVersion, forKey: Self.versionKey)
+        }
     }
 
-    private func seedVerses(from csv: String, books: [BibleBook]) {
+    private func seedVersesFromCSV(_ csv: String, bookIDs: [String: Int], in context: ModelContext) async -> Int {
         let sourceNames = Self.sourceBookNames
+        var pending = 0
+        var total = 0
+
         for row in csvRows(csv).dropFirst() {
             guard row.count >= 4,
                   let abbreviation = sourceNames[row[0].trimmingCharacters(in: .whitespacesAndNewlines)],
-                  let bookId = books.first(where: { $0.abbreviation == abbreviation })?.id,
+                  let bookId = bookIDs[abbreviation],
                   let chapter = Int(row[1]),
-                  let verse = Int(row[2]),
-                  !row[3].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            modelContext.insert(BibleVerseEntity(bookId: bookId, chapter: chapter, verse: verse, text: row[3].replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)))
+                  let verse = Int(row[2]) else { continue }
+            let text = normalizeWhitespace(row[3])
+            guard !text.isEmpty else { continue }
+
+            context.insert(BibleVerseEntity(bookId: bookId, chapter: chapter, verse: verse, text: text))
+            pending += 1
+            total += 1
+            if pending >= Self.batchSaveSize {
+                try? context.save()
+                pending = 0
+                await Task.yield()
+            }
+        }
+        if pending > 0 {
+            try? context.save()
+        }
+        return total
+    }
+
+    private func seedVersesFromJSON(in context: ModelContext) async -> Int {
+        var pending = 0
+        var total = 0
+        let decoder = JSONDecoder()
+
+        for fileName in Self.bundledJSONFiles {
+            guard let url = Bundle.main.url(forResource: fileName, withExtension: "json")
+                ?? Bundle.main.url(forResource: fileName, withExtension: "json", subdirectory: "Bible"),
+                  let data = try? Data(contentsOf: url),
+                  let file = try? decoder.decode(BibleFileJSON.self, from: data) else { continue }
+
+            for book in file.books {
+                for (chapterIdx, verses) in book.chapters.enumerated() {
+                    let chapterNum = chapterIdx + 1
+                    for (verseIdx, rawText) in verses.enumerated() {
+                        let text = normalizeWhitespace(rawText)
+                        guard !text.isEmpty else { continue }
+                        context.insert(BibleVerseEntity(
+                            bookId: book.id,
+                            chapter: chapterNum,
+                            verse: verseIdx + 1,
+                            text: text
+                        ))
+                        pending += 1
+                        total += 1
+                        if pending >= Self.batchSaveSize {
+                            try? context.save()
+                            pending = 0
+                            await Task.yield()
+                        }
+                    }
+                }
+            }
+        }
+        if pending > 0 {
+            try? context.save()
+        }
+        return total
+    }
+
+    // MARK: - Stage 2: Cross-References (Deferred Background)
+
+    private func scheduleCrossReferenceSeedIfNeeded() {
+        guard activeXrefSeedTask == nil else { return }
+
+        let stored = UserDefaults.standard.integer(forKey: Self.xrefVersionKey)
+        if stored >= Self.currentVersion {
+            let context = ModelContext(modelContainer)
+            let count = (try? context.fetchCount(FetchDescriptor<BibleCrossReferenceEntity>())) ?? 0
+            if count > 0 { return }
+        }
+
+        activeXrefSeedTask = Task(priority: .background) {
+            await self.performCrossReferenceSeed()
+            self.activeXrefSeedTask = nil
         }
     }
 
-    private func seedCrossReferences(from source: String, books: [BibleBook]) {
-        let aliases = Self.crossReferenceAliases
+    private func performCrossReferenceSeed() async {
+        guard let referencesURL = Bundle.main.url(forResource: "cross_references", withExtension: "txt")
+            ?? Bundle.main.url(forResource: "cross_references", withExtension: "txt", subdirectory: "Bible/scrollmapper"),
+              let references = try? String(contentsOf: referencesURL, encoding: .utf8) else {
+            return
+        }
+
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+
+        try? context.delete(model: BibleCrossReferenceEntity.self)
+        try? context.save()
+
+        let books = BibleRepository.allBooks
         let bookIDs = Dictionary(uniqueKeysWithValues: books.map { ($0.abbreviation, $0.id) })
-        for line in source.split(whereSeparator: \.isNewline).dropFirst() {
+        let aliases = Self.crossReferenceAliases
+
+        var pending = 0
+        var total = 0
+
+        for line in references.split(whereSeparator: \.isNewline).dropFirst() {
             let columns = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
             guard columns.count >= 3,
                   let from = parseReference(columns[0], aliases: aliases, bookIDs: bookIDs),
                   let to = parseReference(columns[1], aliases: aliases, bookIDs: bookIDs),
-                  let votes = Int(columns[2]) else { continue }
-            modelContext.insert(BibleCrossReferenceEntity(fromBookId: from.bookId, fromChapter: from.chapter, fromVerse: from.verse, toBookId: to.bookId, toChapter: to.chapter, toVerseStart: to.verse, toVerseEnd: to.verseEnd, votes: votes))
+                  let votes = Int(columns[2]),
+                  votes >= 1 else { continue }
+
+            context.insert(BibleCrossReferenceEntity(
+                fromBookId: from.bookId,
+                fromChapter: from.chapter,
+                fromVerse: from.verse,
+                toBookId: to.bookId,
+                toChapter: to.chapter,
+                toVerseStart: to.verse,
+                toVerseEnd: to.verseEnd,
+                votes: votes
+            ))
+            pending += 1
+            total += 1
+            if pending >= Self.batchSaveSize {
+                try? context.save()
+                pending = 0
+                await Task.yield()
+            }
         }
+        if pending > 0 {
+            try? context.save()
+        }
+
+        if total > 0 {
+            UserDefaults.standard.set(Self.currentVersion, forKey: Self.xrefVersionKey)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func normalizeWhitespace(_ raw: String) -> String {
+        raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     private func parseReference(_ value: String, aliases: [String: String], bookIDs: [String: Int]) -> (bookId: Int, chapter: Int, verse: Int, verseEnd: Int)? {
@@ -200,13 +368,6 @@ actor BibleAssetSeeder {
         }
         if !field.isEmpty || !row.isEmpty { row.append(field); rows.append(row) }
         return rows
-    }
-
-    private func flushBatch(_ buffer: inout [BibleVerseEntity]) {
-        for entity in buffer {
-            modelContext.insert(entity)
-        }
-        buffer.removeAll(keepingCapacity: true)
     }
 
     private static let sourceBookNames: [String: String] = [

@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Represents the liturgical seasons of the Catholic Church.
 /// Drives theme changes, prayer suggestions, and AI tone adaptation.
-enum LiturgicalSeason: String, CaseIterable, Codable {
+enum LiturgicalSeason: String, CaseIterable, Codable, Sendable {
     case advent = "Advent"
     case christmas = "Christmas"
     case lent = "Lent"

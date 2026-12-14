@@ -3,6 +3,7 @@ import SwiftUI
 enum ReadingMode: String, CaseIterable, Identifiable {
     case scroll = "SCROLL"
     case codex = "CODEX"
+    case article = "ARTICLE"
 
     var id: String { rawValue }
 
@@ -12,6 +13,8 @@ enum ReadingMode: String, CaseIterable, Identifiable {
             return "Scroll"
         case .codex:
             return "Book"
+        case .article:
+            return "Article"
         }
     }
 
@@ -21,6 +24,19 @@ enum ReadingMode: String, CaseIterable, Identifiable {
             return "Read continuously like a scroll"
         case .codex:
             return "Turn pages like a book"
+        case .article:
+            return "Read cleanly like a web article"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .scroll:
+            return "scroll"
+        case .codex:
+            return "book"
+        case .article:
+            return "doc.plaintext"
         }
     }
 }
@@ -180,7 +196,7 @@ struct ReadingTheme {
                 decorativeHighlightTint: .white,
                 showScrollDecor: false,
                 showBookBinding: false,
-                allowedModes: [.scroll]
+                allowedModes: nil
             )
         }
 
@@ -199,7 +215,7 @@ struct ReadingTheme {
             decorativeHighlightTint: .white,
             showScrollDecor: false,
             showBookBinding: false,
-            allowedModes: [.scroll]
+            allowedModes: nil
         )
     }
 }

@@ -1,6 +1,6 @@
 import Foundation
 
-struct LiturgicalDay: Identifiable, Hashable {
+struct LiturgicalDay: Identifiable, Hashable, Sendable {
     var id: Date { date }
     let date: Date
     let season: LiturgicalSeason
@@ -9,8 +9,20 @@ struct LiturgicalDay: Identifiable, Hashable {
     let liturgicalColor: LiturgicalColor
     let saintOfDay: String?
     let optionalMemorials: [String]
+    let liturgicalYear: String?
+    let psalterWeek: Int?
 
-    init(date: Date, season: LiturgicalSeason, celebration: String, rank: CelebrationRank, liturgicalColor: LiturgicalColor, saintOfDay: String? = nil, optionalMemorials: [String] = []) {
+    init(
+        date: Date,
+        season: LiturgicalSeason,
+        celebration: String,
+        rank: CelebrationRank,
+        liturgicalColor: LiturgicalColor,
+        saintOfDay: String? = nil,
+        optionalMemorials: [String] = [],
+        liturgicalYear: String? = nil,
+        psalterWeek: Int? = nil
+    ) {
         self.date = date
         self.season = season
         self.celebration = celebration
@@ -18,10 +30,12 @@ struct LiturgicalDay: Identifiable, Hashable {
         self.liturgicalColor = liturgicalColor
         self.saintOfDay = saintOfDay
         self.optionalMemorials = optionalMemorials
+        self.liturgicalYear = liturgicalYear
+        self.psalterWeek = psalterWeek
     }
 }
 
-enum CelebrationRank: String, Hashable {
+enum CelebrationRank: String, Hashable, Sendable {
     case solemnity = "Solemnity"
     case feast = "Feast"
     case memorial = "Memorial"
@@ -30,7 +44,7 @@ enum CelebrationRank: String, Hashable {
     case sunday = "Sunday"
 }
 
-enum LiturgicalColor: String, Hashable {
+enum LiturgicalColor: String, Hashable, Sendable {
     case green = "Green"
     case violet = "Violet"
     case white = "White"
@@ -42,7 +56,7 @@ enum LiturgicalColor: String, Hashable {
     var displayName: String { rawValue }
 }
 
-struct LiturgicalWeek {
+struct LiturgicalWeek: Sendable {
     let weekNumber: Int
     let season: LiturgicalSeason
     let days: [LiturgicalDay]

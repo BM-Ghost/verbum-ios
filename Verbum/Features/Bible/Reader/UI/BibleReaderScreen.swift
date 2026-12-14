@@ -10,11 +10,21 @@ struct BibleReaderScreen: View {
     @Environment(\.scenePhase) private var scenePhase
 
     let onAskAi: (String) -> Void
-    let onBookSwitchNeeded: ((BibleBook, Int, Int) -> Void)?
+    let onBookSwitchNeeded: ((BibleBook, Int, [Int]) -> Void)?
 
-    init(book: BibleBook, initialChapter: Int = 1, initialVerse: Int? = nil, initialVerses: [Verse]? = nil, onAskAi: @escaping (String) -> Void = { _ in }, onBookSwitchNeeded: ((BibleBook, Int, Int) -> Void)? = nil) {
+    init(
+        book: BibleBook,
+        initialChapter: Int = 1,
+        initialVerse: Int? = nil,
+        initialTargetVerses: [Int]? = nil,
+        initialVerses: [Verse]? = nil,
+        onAskAi: @escaping (String) -> Void = { _ in },
+        onBookSwitchNeeded: ((BibleBook, Int, [Int]) -> Void)? = nil
+    ) {
         if let verses = initialVerses, !verses.isEmpty {
-            _viewModel = StateObject(wrappedValue: BibleReaderViewModel(book: book, initialChapter: initialChapter, initialVerses: verses))
+            _viewModel = StateObject(wrappedValue: BibleReaderViewModel(book: book, initialChapter: initialChapter, initialVerse: initialVerse, initialVerses: verses))
+        } else if let targetNumbers = initialTargetVerses, !targetNumbers.isEmpty {
+            _viewModel = StateObject(wrappedValue: BibleReaderViewModel(book: book, initialChapter: initialChapter, initialTargetVerses: targetNumbers))
         } else {
             _viewModel = StateObject(wrappedValue: BibleReaderViewModel(book: book, initialChapter: initialChapter, initialVerse: initialVerse))
         }
@@ -61,15 +71,20 @@ struct BibleReaderScreen: View {
             case .success(let verses):
                 Group {
                     switch viewModel.readingMode {
-                    case .scroll:
+                    case .scroll, .article:
                         ScrollReadingView(
-                            verses: verses,
+                            chapterSections: viewModel.loadedChapters.isEmpty
+                                ? [ChapterSection(chapter: viewModel.currentChapter, verses: verses)]
+                                : viewModel.loadedChapters,
                             chapter: viewModel.currentChapter,
+                            totalChapters: viewModel.book.chapterCount,
                             bookName: viewModel.book.name,
                             fontSize: viewModel.fontSize,
                             typographyStyle: viewModel.typographyStyle,
                             theme: theme,
+                            isArticleMode: viewModel.readingMode == .article,
                             bookmarkedVerses: viewModel.bookmarkedVerses,
+                            targetChapter: viewModel.targetChapter,
                             targetVerses: viewModel.targetVerses,
                             targetVerseRange: viewModel.targetVerseRange,
                             onTargetVerseConsumed: { viewModel.onTargetVerseConsumed() },
@@ -77,8 +92,11 @@ struct BibleReaderScreen: View {
                                 viewModel.loadCrossReferences(for: verse)
                                 selectedVerse = verse
                             },
-                            onCurrentVerseChange: { verse in
-                                viewModel.updateCurrentVerse(verse)
+                            onVisiblePositionChange: { chapter, verse in
+                                viewModel.updateVisiblePosition(chapter: chapter, verse: verse)
+                            },
+                            onReachEndOfLoadedChapters: {
+                                viewModel.appendNextChapterIfNeeded()
                             }
                         )
                     case .codex:
@@ -91,6 +109,8 @@ struct BibleReaderScreen: View {
                             typographyStyle: viewModel.typographyStyle,
                             theme: theme,
                             bookmarkedVerses: viewModel.bookmarkedVerses,
+                            targetVerses: viewModel.targetVerses,
+                            targetVerseRange: viewModel.targetVerseRange,
                             onVerseTap: { verse in
                                 viewModel.loadCrossReferences(for: verse)
                                 selectedVerse = verse
@@ -153,11 +173,9 @@ struct BibleReaderScreen: View {
         .background(theme.pageBackground)
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
-            viewModel.onBookSwitchNeeded = { newBook, chapter, verse in
-                // Use the callback to handle book switching
-                onBookSwitchNeeded?(newBook, chapter, verse)
+            viewModel.onBookSwitchNeeded = { newBook, chapter, verses in
+                onBookSwitchNeeded?(newBook, chapter, verses)
             }
-            // Save position when view appears
             viewModel.saveCurrentPosition()
         }
         .onDisappear {
@@ -170,22 +188,44 @@ struct BibleReaderScreen: View {
                 viewModel.saveCurrentPosition()
             }
         }
-        .sheet(isPresented: $showThemePicker) {
-            ThemePickerView(
-                viewModel: ThemePickerViewModel(
-                    selectedTheme: viewModel.themeType,
-                    selectedTypography: viewModel.typographyStyle,
-                    onApply: { theme, typography in
-                        viewModel.setThemeType(theme, isDarkMode: colorScheme == .dark)
-                        viewModel.setTypographyStyle(typography)
-                    },
-                    onPreview: { theme, typography in
-                        viewModel.previewThemeType(theme)
-                        viewModel.setTypographyStyle(typography)
-                    }
-                )
+        .sheet(isPresented: $viewModel.showChapterNav) {
+            ChapterPickerSheet(
+                bookName: viewModel.book.name,
+                totalChapters: viewModel.book.chapterCount,
+                currentChapter: viewModel.currentChapter,
+                accentColor: theme.accentColor,
+                onSelectChapter: { chapter in
+                    viewModel.jumpToChapter(chapter)
+                }
             )
             .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showThemePicker) {
+            ThemePickerView(
+                selectedTheme: viewModel.themeType,
+                selectedTypography: viewModel.typographyStyle,
+                selectedReadingMode: viewModel.readingMode,
+                selectedFontSize: viewModel.fontSize,
+                onApply: { theme, typography, mode, size in
+                    viewModel.applyAppearance(
+                        theme: theme,
+                        typography: typography,
+                        readingMode: mode,
+                        fontSize: size,
+                        isDarkMode: colorScheme == .dark
+                    )
+                },
+                onPreview: { theme, typography, mode, size in
+                    viewModel.previewAppearance(
+                        theme: theme,
+                        typography: typography,
+                        readingMode: mode,
+                        fontSize: size
+                    )
+                }
+            )
+            .presentationDetents([.large, .medium])
             .presentationDragIndicator(.visible)
         }
         .sheet(item: $selectedVerse) { verse in
@@ -194,17 +234,21 @@ struct BibleReaderScreen: View {
                 references: viewModel.selectedVerseReferences,
                 isLoadingReferences: viewModel.isLoadingReferences,
                 isBookmarked: viewModel.bookmarkedVerses.contains(verse.id),
-                onBookmark: { viewModel.toggleBookmark(verseId: verse.id) },
-                onShare: {
+                onBookmark: { viewModel.toggleBookmark(verse: verse) },
+                onCopy: {
                     UIPasteboard.general.string =
                         "\(verse.bookName) \(verse.chapter):\(verse.verseNumber)\n\n\(verse.text)"
+                },
+                onSelectReference: { ref in
+                    selectedVerse = nil
+                    viewModel.navigateToCrossReference(ref)
                 },
                 onAskAi: {
                     onAskAi("Please explain \(verse.bookName) \(verse.chapter):\(verse.verseNumber): \(verse.text)")
                 },
                 onDismiss: { selectedVerse = nil }
             )
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
     }
@@ -312,6 +356,47 @@ struct BibleReaderScreen: View {
     }
 }
 
+// MARK: - Chapter Picker Sheet
+
+private struct ChapterPickerSheet: View {
+    let bookName: String
+    let totalChapters: Int
+    let currentChapter: Int
+    let accentColor: Color
+    let onSelectChapter: (Int) -> Void
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 5)
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 10) {
+                    ForEach(1...max(1, totalChapters), id: \.self) { chapter in
+                        let isCurrent = chapter == currentChapter
+                        Button {
+                            onSelectChapter(chapter)
+                        } label: {
+                            Text("\(chapter)")
+                                .font(VerbumTypography.titleSmall)
+                                .fontWeight(isCurrent ? .bold : .medium)
+                                .foregroundStyle(isCurrent ? Color.white : Color.primary)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 46)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(isCurrent ? accentColor : Color.secondary.opacity(0.12))
+                                )
+                        }
+                    }
+                }
+                .padding(VerbumSpacing.screenPadding)
+            }
+            .navigationTitle("\(bookName) — Chapters")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
 // MARK: - Verse Actions Sheet
 
 private struct VerseActionsSheet: View {
@@ -320,89 +405,154 @@ private struct VerseActionsSheet: View {
     let isLoadingReferences: Bool
     let isBookmarked: Bool
     let onBookmark: () -> Void
-    let onShare: () -> Void
+    let onCopy: () -> Void
+    let onSelectReference: (BibleCrossReference) -> Void
     let onAskAi: () -> Void
     let onDismiss: () -> Void
 
+    @State private var copied = false
+
+    private var sharePayload: String {
+        "\(verse.bookName) \(verse.chapter):\(verse.verseNumber)\n\n“\(verse.text)”\n\n— Verbum Dei"
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Reference
-            Text("\(verse.bookName) \(verse.chapter):\(verse.verseNumber)")
-                .font(VerbumTypography.titleMedium)
-                .foregroundStyle(Color.accentColor)
+        ScrollView {
+            VStack(alignment: .leading, spacing: VerbumSpacing.md) {
+                // Header
+                HStack {
+                    Text("\(verse.bookName) \(verse.chapter):\(verse.verseNumber)")
+                        .font(VerbumTypography.titleMedium)
+                        .foregroundStyle(Color.accentColor)
+                    Spacer()
+                    if isBookmarked {
+                        Label("Saved", systemImage: "bookmark.fill")
+                            .font(VerbumTypography.labelSmall)
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                    }
+                }
 
-            Spacer().frame(height: VerbumSpacing.sm)
+                // Verse text
+                Text("“\(verse.text)”")
+                    .font(ScriptureTypography.verseText)
+                    .lineSpacing(6)
+                    .foregroundStyle(Color.primary)
+                    .fixedSize(horizontal: false, vertical: true)
 
-            // Verse text
-            Text(verse.text)
-                .font(VerbumTypography.bodyMedium)
-                .foregroundStyle(Color.primary)
-                .fixedSize(horizontal: false, vertical: true)
+                // Quick Action Bar
+                HStack(spacing: 10) {
+                    actionTile(
+                        title: isBookmarked ? "Saved" : "Bookmark",
+                        icon: isBookmarked ? "bookmark.fill" : "bookmark",
+                        action: {
+                            onBookmark()
+                            onDismiss()
+                        }
+                    )
 
-            Spacer().frame(height: VerbumSpacing.lg)
+                    actionTile(
+                        title: copied ? "Copied" : "Copy",
+                        icon: copied ? "checkmark" : "doc.on.doc",
+                        action: {
+                            onCopy()
+                            copied = true
+                        }
+                    )
 
-            Divider()
+                    ShareLink(item: sharePayload) {
+                        VStack(spacing: 6) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 16, weight: .medium))
+                            Text("Share")
+                                .font(VerbumTypography.labelSmall)
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.accentColor.opacity(0.1))
+                        )
+                    }
 
-            Text("Related passages")
-                .font(VerbumTypography.titleSmall)
-                .foregroundStyle(Color.accentColor)
-                .padding(.top, VerbumSpacing.md)
+                    actionTile(
+                        title: "Ask AI",
+                        icon: "sparkles",
+                        action: {
+                            onAskAi()
+                            onDismiss()
+                        }
+                    )
+                }
 
-            if isLoadingReferences {
-                ProgressView("Loading local references…")
-                    .padding(.vertical, VerbumSpacing.sm)
-            } else if references.isEmpty {
-                Text("No related passages found.")
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, VerbumSpacing.sm)
-            } else {
-                ForEach(references) { reference in
-                    Text("\(reference.toBookName) \(reference.toChapter):\(reference.toVerseStart)" + (reference.toVerseEnd > reference.toVerseStart ? "-\(reference.toVerseEnd)" : ""))
-                        .font(VerbumTypography.bodyMedium)
-                        .padding(.vertical, VerbumSpacing.xs)
+                Divider()
+
+                // Cross-References
+                VStack(alignment: .leading, spacing: VerbumSpacing.sm) {
+                    Text("CROSS-REFERENCES")
+                        .font(VerbumTypography.labelMedium)
+                        .tracking(1.2)
+                        .foregroundStyle(Color.accentColor)
+
+                    if isLoadingReferences {
+                        ProgressView("Loading cross-references…")
+                            .padding(.vertical, VerbumSpacing.sm)
+                    } else if references.isEmpty {
+                        Text("No cross-references indexed for this verse yet.")
+                            .font(VerbumTypography.bodySmall)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, VerbumSpacing.xs)
+                    } else {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), spacing: 8)], alignment: .leading, spacing: 8) {
+                            ForEach(references) { reference in
+                                let label = "\(reference.toBookName) \(reference.toChapter):\(reference.toVerseStart)"
+                                    + (reference.toVerseEnd > reference.toVerseStart ? "–\(reference.toVerseEnd)" : "")
+                                Button {
+                                    onSelectReference(reference)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(label)
+                                            .font(VerbumTypography.labelMedium)
+                                            .lineLimit(1)
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .foregroundStyle(Color.primary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .frame(maxWidth: .infinity)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color.secondary.opacity(0.12))
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
-
-            // Bookmark
-            Button(action: {
-                onBookmark()
-                onDismiss()
-            }) {
-                Label(
-                    "Bookmark",
-                    systemImage: isBookmarked ? "bookmark.fill" : "bookmark"
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, VerbumSpacing.sm)
-            }
-
-            Divider()
-
-            // Share
-            Button(action: {
-                onShare()
-                onDismiss()
-            }) {
-                Label("Share", systemImage: "square.and.arrow.up")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, VerbumSpacing.sm)
-            }
-
-            Divider()
-
-            // Ask AI
-            Button(action: {
-                onAskAi()
-                onDismiss()
-            }) {
-                Label("Ask Verbum AI", systemImage: "sparkles")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, VerbumSpacing.sm)
-            }
-
-            Spacer().frame(height: VerbumSpacing.lg)
+            .padding(VerbumSpacing.screenPadding)
         }
-        .padding(.horizontal, VerbumSpacing.screenPadding)
-        .padding(.top, VerbumSpacing.lg)
+    }
+
+    private func actionTile(title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .medium))
+                Text(title)
+                    .font(VerbumTypography.labelSmall)
+            }
+            .foregroundStyle(Color.accentColor)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.1))
+            )
+        }
     }
 }

@@ -27,21 +27,31 @@ actor PrayerAssetSeeder {
     static let currentVersion = 2
     private static let versionKey = "PRAYER_SEED_VERSION"
 
-    private let modelContext: ModelContext
+    private let modelContainer: ModelContainer
     private var hasSeeded = false
+    private var activeSeedTask: Task<Void, Never>?
 
-    init(modelContext: ModelContext) {
-        self.modelContext = modelContext
+    init(modelContainer: ModelContainer) {
+        self.modelContainer = modelContainer
     }
 
     func seed() async {
         guard !hasSeeded else { return }
+        if let activeSeedTask {
+            await activeSeedTask.value
+            return
+        }
         let stored = UserDefaults.standard.integer(forKey: Self.versionKey)
         guard stored < Self.currentVersion else {
             hasSeeded = true
             return
         }
-        await performSeed()
+        let task = Task(priority: .utility) {
+            await self.performSeed()
+        }
+        activeSeedTask = task
+        await task.value
+        activeSeedTask = nil
         hasSeeded = true
     }
 
@@ -52,7 +62,10 @@ actor PrayerAssetSeeder {
             let file = try? JSONDecoder().decode(PrayersFileJSON.self, from: data)
         else { return }
 
-        try? modelContext.delete(model: PrayerEntity.self)
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+
+        try? context.delete(model: PrayerEntity.self)
 
         for prayer in file.prayers {
             let entity = PrayerEntity(
@@ -64,10 +77,10 @@ actor PrayerAssetSeeder {
                 seasonRecommendation: prayer.seasonRecommendation,
                 orderIndex: prayer.orderIndex
             )
-            modelContext.insert(entity)
+            context.insert(entity)
         }
 
-        try? modelContext.save()
+        try? context.save()
         UserDefaults.standard.set(Self.currentVersion, forKey: Self.versionKey)
     }
 }

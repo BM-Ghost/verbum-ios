@@ -1,6 +1,6 @@
 import Foundation
 
-final class LiturgicalCalendarEngine {
+final class LiturgicalCalendarEngine: Sendable {
 
     func getLiturgicalDay(date: Date) -> LiturgicalDay {
         let season = computeSeason(date: date)

@@ -58,6 +58,8 @@
 		8B494171AF415B33E1D878FC /* unifrakturcook_bold.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 7445F3BA94EE9F17265DE02D /* unifrakturcook_bold.ttf */; };
 		8CB39559475BB273236FC22D /* VerbumColors.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0512A0C1D9D3D3EE71F9CED9 /* VerbumColors.swift */; };
 		8ED334C5B28D59E6C033DEEB /* LiturgicalCalendarScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4973D29BA225FDCF818A877 /* LiturgicalCalendarScreen.swift */; };
+		A1B2C3D4E5F60718293A4B5D /* LiturgicalCalendarService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5C /* LiturgicalCalendarService.swift */; };
+		B2C3D4E5F60718293A4B5C6E /* DailyReadingsService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2C3D4E5F60718293A4B5C6D /* DailyReadingsService.swift */; };
 		9001F7B30F22C45B69CDFE8E /* ProfileModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F529BA3F9EDECF17E7A9C095 /* ProfileModels.swift */; };
 		91A73679C68930B8860B0222 /* ot_history.json in Resources */ = {isa = PBXBuildFile; fileRef = 67CB9E5B1672616530097927 /* ot_history.json */; };
 		95D02D47387D80860704B132 /* VerbumNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9292F248640A8B53BF853925 /* VerbumNavigation.swift */; };
@@ -89,6 +91,8 @@
 		F55482C94A72A4710181F456 /* ot_wisdom.json in Resources */ = {isa = PBXBuildFile; fileRef = 2A151B8E1D46B57B13BA5B0F /* ot_wisdom.json */; };
 		F677FD12BB9613C5ACE73A0F /* AuthRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = F35C5607D98876A728846825 /* AuthRepository.swift */; };
 		F6B3183B66E3CB5B4CDEBAA3 /* ot_law.json in Resources */ = {isa = PBXBuildFile; fileRef = D8817E8953EAB52C31B3E7AB /* ot_law.json */; };
+		C3D4E5F60718293A4B5C6D7E /* DRC.csv in Resources */ = {isa = PBXBuildFile; fileRef = C3D4E5F60718293A4B5C6D7F /* DRC.csv */; };
+		D4E5F60718293A4B5C6D7E8F /* cross_references.txt in Resources */ = {isa = PBXBuildFile; fileRef = D4E5F60718293A4B5C6D7E80 /* cross_references.txt */; };
 		F6FE50B302A31BEC3E639FD6 /* SeasonalState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 657CE775154F123D4A8A34B0 /* SeasonalState.swift */; };
 		F753CA0080BAA8FBD4E1413E /* ProfileRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80AAFD80EBC154E10A9B2692 /* ProfileRepository.swift */; };
 		F76C2D38F8A22683807CA5E6 /* CommunityRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 402C438F6A9F332947C96675 /* CommunityRepository.swift */; };
@@ -185,6 +189,8 @@
 		D08FB7B18BA5BF9038001A28 /* PrayerScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrayerScreen.swift; sourceTree = "<group>"; };
 		D640346DB245D78B29DB7354 /* VerbumAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VerbumAPIClient.swift; sourceTree = "<group>"; };
 		D8817E8953EAB52C31B3E7AB /* ot_law.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = ot_law.json; sourceTree = "<group>"; };
+		C3D4E5F60718293A4B5C6D7F /* DRC.csv */ = {isa = PBXFileReference; lastKnownFileType = text; path = DRC.csv; sourceTree = "<group>"; };
+		D4E5F60718293A4B5C6D7E80 /* cross_references.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = cross_references.txt; sourceTree = "<group>"; };
 		D8D6F776E656839C13C5BA87 /* MissalViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MissalViewModel.swift; sourceTree = "<group>"; };
 		D8ED4BC9315976CAE811D468 /* DTOs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DTOs.swift; sourceTree = "<group>"; };
 		DD96BA8E75DB9459F93D3269 /* eb_garamond_medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = eb_garamond_medium.ttf; sourceTree = "<group>"; };
@@ -193,6 +199,8 @@
 		E3CEE79D54EA2DCA227E83CB /* AuthScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthScreen.swift; sourceTree = "<group>"; };
 		E430AA26502E5DF90F53CE5D /* CommunityViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommunityViewModel.swift; sourceTree = "<group>"; };
 		E4973D29BA225FDCF818A877 /* LiturgicalCalendarScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiturgicalCalendarScreen.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B5C /* LiturgicalCalendarService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiturgicalCalendarService.swift; sourceTree = "<group>"; };
+		B2C3D4E5F60718293A4B5C6D /* DailyReadingsService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DailyReadingsService.swift; sourceTree = "<group>"; };
 		E85298063FFE863F41D52850 /* CalendarViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarViewModel.swift; sourceTree = "<group>"; };
 		E9EAAD17706370C6D1AF6107 /* AiChatViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AiChatViewModel.swift; sourceTree = "<group>"; };
 		ED4408AB83D1F65310A6B56C /* CreatePostScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreatePostScreen.swift; sourceTree = "<group>"; };
@@ -525,6 +533,7 @@
 				E85298063FFE863F41D52850 /* CalendarViewModel.swift */,
 				E2A81B430112CC356CF14B48 /* LiturgicalCalendarEngine.swift */,
 				E4973D29BA225FDCF818A877 /* LiturgicalCalendarScreen.swift */,
+				A1B2C3D4E5F60718293A4B5C /* LiturgicalCalendarService.swift */,
 			);
 			path = Calendar;
 			sourceTree = "<group>";
@@ -533,6 +542,7 @@
 			isa = PBXGroup;
 			children = (
 				90150773221EE43D6A1D9A8C /* Models */,
+				B2C3D4E5F60718293A4B5C6D /* DailyReadingsService.swift */,
 				50AA6B354C2E08EE08D20502 /* MissalRepository.swift */,
 				98A11A6B794FF8BC0689C981 /* MissalScreen.swift */,
 				D8D6F776E656839C13C5BA87 /* MissalViewModel.swift */,
@@ -572,6 +582,7 @@
 		F173B6389E000EF57103CF34 /* Bible */ = {
 			isa = PBXGroup;
 			children = (
+				E5F60718293A4B5C6D7E8F90 /* scrollmapper */,
 				7A4430C92AA00B8C107B3435 /* nt_acts_epistles.json */,
 				2D14200E884B7567DCFC5E77 /* nt_catholic_rev.json */,
 				7088EDC680C138CF20CB7EF3 /* nt_gospels.json */,
@@ -581,6 +592,15 @@
 				2A151B8E1D46B57B13BA5B0F /* ot_wisdom.json */,
 			);
 			path = Bible;
+			sourceTree = "<group>";
+		};
+		E5F60718293A4B5C6D7E8F90 /* scrollmapper */ = {
+			isa = PBXGroup;
+			children = (
+				C3D4E5F60718293A4B5C6D7F /* DRC.csv */,
+				D4E5F60718293A4B5C6D7E80 /* cross_references.txt */,
+			);
+			path = scrollmapper;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -674,6 +694,8 @@
 				1F05CFFF3E5A229F19B3B8B1 /* nt_gospels.json in Resources */,
 				91A73679C68930B8860B0222 /* ot_history.json in Resources */,
 				F6B3183B66E3CB5B4CDEBAA3 /* ot_law.json in Resources */,
+				C3D4E5F60718293A4B5C6D7E /* DRC.csv in Resources */,
+				D4E5F60718293A4B5C6D7E8F /* cross_references.txt in Resources */,
 				95E55AAD1075637948935597 /* ot_prophets.json in Resources */,
 				F55482C94A72A4710181F456 /* ot_wisdom.json in Resources */,
 				E4DA686681BC1938F509A11A /* prayers.json in Resources */,
@@ -722,9 +744,11 @@
 				A53E90F95F703F2BF6693809 /* KeyScreenPreviews.swift in Sources */,
 				709775790EC4A22D35182379 /* LiturgicalCalendarEngine.swift in Sources */,
 				8ED334C5B28D59E6C033DEEB /* LiturgicalCalendarScreen.swift in Sources */,
+				A1B2C3D4E5F60718293A4B5D /* LiturgicalCalendarService.swift in Sources */,
 				D25CBEFD8DE0EA831FFBFE28 /* LiturgicalSeason.swift in Sources */,
 				B41BBBA95C96CC60A5BAFDCF /* LiturgicalSeasonBanner.swift in Sources */,
 				327168B328B336BF6816CDB5 /* LiturgicalTheme.swift in Sources */,
+				B2C3D4E5F60718293A4B5C6E /* DailyReadingsService.swift in Sources */,
 				38D65F22116F2025D7204B30 /* MissalModels.swift in Sources */,
 				F50057930335BF9450C1FF53 /* MissalReadingCard.swift in Sources */,
 				D0690AA679C6DF50458E2B5B /* MissalRepository.swift in Sources */,

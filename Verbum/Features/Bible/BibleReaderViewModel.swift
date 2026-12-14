@@ -1,9 +1,16 @@
 import SwiftUI
 
+struct ChapterSection: Identifiable, Equatable {
+    let chapter: Int
+    let verses: [Verse]
+    var id: Int { chapter }
+}
+
 @MainActor
 final class BibleReaderViewModel: ObservableObject {
     // MARK: - Core reading state
     @Published var state: VerbumResult<[Verse]> = .loading
+    @Published var loadedChapters: [ChapterSection] = []
     @Published var currentChapter: Int = 1
     @Published var fontSize: CGFloat = 18
     @Published var bookmarkedVerses: Set<String> = []
@@ -19,6 +26,7 @@ final class BibleReaderViewModel: ObservableObject {
     @Published var isSearching = false
 
     // MARK: - Target verses (scroll-to / highlight)
+    @Published var targetChapter: Int? = nil
     @Published var targetVerses: Set<Int> = []
     @Published var targetVerseRange: (start: Int, end: Int)? = nil
     @Published var currentTargetIndex: Int = 0
@@ -32,23 +40,58 @@ final class BibleReaderViewModel: ObservableObject {
     private let searchUseCase: SearchBibleUseCase
     private var searchTask: Task<Void, Never>?
     private var suggestionTask: Task<Void, Never>?
-    var onBookSwitchNeeded: ((BibleBook, Int, Int) -> Void)?
+    private var chapterLoadTask: Task<Void, Never>?
+    var onBookSwitchNeeded: ((BibleBook, Int, [Int]) -> Void)?
 
-    init(book: BibleBook, initialChapter: Int = 1, initialVerse: Int? = nil, initialVerses: [Verse]? = nil, repository: BibleRepository? = nil) {
+    private enum PreferenceKeys {
+        static let themeType = "verbum_reader_theme_type"
+        static let typographyStyle = "verbum_reader_typography_style"
+        static let readingMode = "verbum_reader_reading_mode"
+        static let fontSize = "verbum_reader_font_size"
+    }
+
+    init(
+        book: BibleBook,
+        initialChapter: Int = 1,
+        initialVerse: Int? = nil,
+        initialTargetVerses: [Int]? = nil,
+        initialVerses: [Verse]? = nil,
+        repository: BibleRepository? = nil
+    ) {
         let repo = repository ?? BibleRepository(modelContext: VerbumDatabase.modelContainer.mainContext)
         self.book = book
         self.repository = repo
         self.searchUseCase = SearchBibleUseCase(repository: repo)
         self.currentChapter = min(max(initialChapter, 1), book.chapterCount)
-        self.currentVerse = initialVerse ?? 1
+        self.currentVerse = initialTargetVerses?.sorted().first ?? initialVerse ?? 1
+
+        // Restore saved reader appearance preferences
+        let defaults = UserDefaults.standard
+        if let rawTheme = defaults.string(forKey: PreferenceKeys.themeType),
+           let savedTheme = ReadingThemeType(rawValue: rawTheme) {
+            self.themeType = savedTheme
+        }
+        if let rawTypo = defaults.string(forKey: PreferenceKeys.typographyStyle),
+           let savedTypo = ReadingTypographyStyle(rawValue: rawTypo) {
+            self.typographyStyle = savedTypo
+        }
+        if let rawMode = defaults.string(forKey: PreferenceKeys.readingMode),
+           let savedMode = ReadingMode(rawValue: rawMode) {
+            self.readingMode = savedMode
+        }
+        let savedFontSize = defaults.double(forKey: PreferenceKeys.fontSize)
+        if savedFontSize >= 12 && savedFontSize <= 32 {
+            self.fontSize = CGFloat(savedFontSize)
+        }
+
         if let verses = initialVerses, !verses.isEmpty {
-            setTargetVerses(verses)
+            setTargetVerses(verses, focusedChapter: self.currentChapter, focusedVerseNumber: initialVerse)
+        } else if let verseNumbers = initialTargetVerses, !verseNumbers.isEmpty {
+            setTargetVerseNumbers(verseNumbers, inChapter: self.currentChapter)
         } else if let verse = initialVerse {
-            targetVerses = [verse]
-            targetVerseLocations = [(book.id, book.name, initialChapter, verse)]
+            setTargetVerseNumbers([verse], inChapter: self.currentChapter)
         }
         loadChapter()
-        // Save initial position
         saveCurrentPosition()
     }
 
@@ -63,11 +106,91 @@ final class BibleReaderViewModel: ObservableObject {
     // MARK: - Chapter loading
 
     func loadChapter() {
+        chapterLoadTask?.cancel()
+        let chapter = currentChapter
+        let bookId = book.id
+        let verses = repository.getVerses(bookId: bookId, chapter: chapter)
+        bookmarkedVerses = repository.getBookmarkedVerseIds(bookId: bookId, chapter: chapter)
+
+        if !verses.isEmpty {
+            loadedChapters = [ChapterSection(chapter: chapter, verses: verses)]
+            state = .success(verses)
+            saveCurrentPosition()
+            return
+        }
+
+        // Initial Bible seeding may still be finishing — await it instead of showing a blank chapter
         state = .loading
-        let verses = repository.getVerses(bookId: book.id, chapter: currentChapter)
-        state = .success(verses)
-        // Save position when chapter loads
-        saveCurrentPosition()
+        chapterLoadTask = Task { [weak self] in
+            guard let self else { return }
+            await self.repository.ensureSeeded()
+            guard !Task.isCancelled, self.currentChapter == chapter else { return }
+            let loaded = self.repository.getVerses(bookId: bookId, chapter: chapter)
+            self.bookmarkedVerses = self.repository.getBookmarkedVerseIds(bookId: bookId, chapter: chapter)
+            if loaded.isEmpty {
+                self.state = .error("Could not load \(self.book.name) chapter \(chapter). Please try again.")
+            } else {
+                self.loadedChapters = [ChapterSection(chapter: chapter, verses: loaded)]
+                self.state = .success(loaded)
+                self.saveCurrentPosition()
+            }
+        }
+    }
+
+    /// Seamlessly appends the next chapter onto the continuous scroll when approaching the end of the current one.
+    func appendNextChapterIfNeeded() {
+        guard let lastLoaded = loadedChapters.last?.chapter,
+              lastLoaded < book.chapterCount else { return }
+        let nextChap = lastLoaded + 1
+        guard !loadedChapters.contains(where: { $0.chapter == nextChap }) else { return }
+
+        let nextVerses = repository.getVerses(bookId: book.id, chapter: nextChap)
+        guard !nextVerses.isEmpty else { return }
+
+        loadedChapters.append(ChapterSection(chapter: nextChap, verses: nextVerses))
+        let nextBookmarks = repository.getBookmarkedVerseIds(bookId: book.id, chapter: nextChap)
+        if !nextBookmarks.isEmpty {
+            bookmarkedVerses.formUnion(nextBookmarks)
+        }
+    }
+
+    func updateVisiblePosition(chapter: Int, verse: Int) {
+        let clampedChapter = min(max(chapter, 1), book.chapterCount)
+        let chapterChanged = clampedChapter != currentChapter
+        if chapterChanged {
+            currentChapter = clampedChapter
+            if let section = loadedChapters.first(where: { $0.chapter == clampedChapter }) {
+                state = .success(section.verses)
+            }
+        }
+        if verse != currentVerse || chapterChanged {
+            currentVerse = verse
+            repository.recordReadingPosition(bookId: book.id, chapter: currentChapter, verse: currentVerse)
+        }
+    }
+
+    func jumpToChapter(_ chapter: Int) {
+        let clamped = min(max(chapter, 1), book.chapterCount)
+        guard clamped != currentChapter else {
+            showChapterNav = false
+            return
+        }
+        currentChapter = clamped
+        currentVerse = 1
+        showChapterNav = false
+        loadChapter()
+    }
+
+    func navigateToCrossReference(_ ref: BibleCrossReference) {
+        let rangeVerses = Array(ref.toVerseStart...max(ref.toVerseStart, ref.toVerseEnd))
+        if ref.toBookId == book.id {
+            currentChapter = min(max(ref.toChapter, 1), book.chapterCount)
+            currentVerse = ref.toVerseStart
+            setTargetVerseNumbers(rangeVerses, inChapter: currentChapter)
+            loadChapter()
+        } else if let targetBook = BibleRepository.allBooks.first(where: { $0.id == ref.toBookId }) {
+            onBookSwitchNeeded?(targetBook, ref.toChapter, rangeVerses)
+        }
     }
 
     func loadCrossReferences(for verse: Verse) {
@@ -105,7 +228,20 @@ final class BibleReaderViewModel: ObservableObject {
 
     // MARK: - Bookmarks
 
+    func toggleBookmark(verse: Verse) {
+        repository.toggleBookmark(bookId: verse.bookId, chapter: verse.chapter, verse: verse.verseNumber)
+        if bookmarkedVerses.contains(verse.id) {
+            bookmarkedVerses.remove(verse.id)
+        } else {
+            bookmarkedVerses.insert(verse.id)
+        }
+    }
+
     func toggleBookmark(verseId: String) {
+        let parts = verseId.split(separator: "_").compactMap { Int($0) }
+        if parts.count == 3 {
+            repository.toggleBookmark(bookId: parts[0], chapter: parts[1], verse: parts[2])
+        }
         if bookmarkedVerses.contains(verseId) {
             bookmarkedVerses.remove(verseId)
         } else {
@@ -119,17 +255,56 @@ final class BibleReaderViewModel: ObservableObject {
         let allowedModes = themeType.resolve(isDark: isDarkMode).allowedModes
         if let allowedModes, !allowedModes.contains(mode) {
             readingMode = allowedModes.first ?? .scroll
-            return
+        } else {
+            readingMode = mode
         }
-        readingMode = mode
+        UserDefaults.standard.set(readingMode.rawValue, forKey: PreferenceKeys.readingMode)
     }
 
     func setThemeType(_ theme: ReadingThemeType, isDarkMode: Bool) {
         themeType = theme
+        UserDefaults.standard.set(theme.rawValue, forKey: PreferenceKeys.themeType)
         let allowedModes = theme.resolve(isDark: isDarkMode).allowedModes
         if let allowedModes, !allowedModes.contains(readingMode) {
             readingMode = allowedModes.first ?? .scroll
+            UserDefaults.standard.set(readingMode.rawValue, forKey: PreferenceKeys.readingMode)
         }
+    }
+
+    func applyAppearance(
+        theme: ReadingThemeType,
+        typography: ReadingTypographyStyle,
+        readingMode: ReadingMode,
+        fontSize: CGFloat,
+        isDarkMode: Bool
+    ) {
+        self.themeType = theme
+        self.typographyStyle = typography
+        self.fontSize = min(max(fontSize, 12), 32)
+        let allowedModes = theme.resolve(isDark: isDarkMode).allowedModes
+        if let allowedModes, !allowedModes.contains(readingMode) {
+            self.readingMode = allowedModes.first ?? .scroll
+        } else {
+            self.readingMode = readingMode
+        }
+
+        let defaults = UserDefaults.standard
+        defaults.set(self.themeType.rawValue, forKey: PreferenceKeys.themeType)
+        defaults.set(self.typographyStyle.rawValue, forKey: PreferenceKeys.typographyStyle)
+        defaults.set(self.readingMode.rawValue, forKey: PreferenceKeys.readingMode)
+        defaults.set(Double(self.fontSize), forKey: PreferenceKeys.fontSize)
+    }
+
+    func previewAppearance(
+        theme: ReadingThemeType,
+        typography: ReadingTypographyStyle,
+        readingMode: ReadingMode,
+        fontSize: CGFloat
+    ) {
+        self.themeType = theme
+        self.typographyStyle = typography
+        self.readingMode = readingMode
+        self.fontSize = min(max(fontSize, 12), 32)
     }
 
     func previewThemeType(_ theme: ReadingThemeType) {
@@ -138,12 +313,20 @@ final class BibleReaderViewModel: ObservableObject {
 
     func setTypographyStyle(_ style: ReadingTypographyStyle) {
         typographyStyle = style
+        UserDefaults.standard.set(style.rawValue, forKey: PreferenceKeys.typographyStyle)
     }
 
     // MARK: - Font size
 
-    func increaseFontSize() { fontSize = min(fontSize + 2, 32) }
-    func decreaseFontSize() { fontSize = max(fontSize - 2, 12) }
+    func increaseFontSize() {
+        fontSize = min(fontSize + 2, 32)
+        UserDefaults.standard.set(Double(fontSize), forKey: PreferenceKeys.fontSize)
+    }
+
+    func decreaseFontSize() {
+        fontSize = max(fontSize - 2, 12)
+        UserDefaults.standard.set(Double(fontSize), forKey: PreferenceKeys.fontSize)
+    }
 
     // MARK: - In-reader search
 
@@ -188,17 +371,19 @@ final class BibleReaderViewModel: ObservableObject {
     func onSearch() {
         let q = searchQuery.trimmingCharacters(in: .whitespaces)
 
-        // In-reader shorthand: jump within the open book.
+        // In-reader shorthand: jump within the open book (supports single verse or range like "3:16-20").
         if let nav = searchUseCase.parseInReaderShorthand(query: q, currentChapter: currentChapter) {
             suggestionTask?.cancel()
             searchTask?.cancel()
-            if nav.chapter != currentChapter {
-                currentChapter = nav.chapter
+            let clampedChapter = min(max(nav.chapter, 1), book.chapterCount)
+            if clampedChapter != currentChapter {
+                currentChapter = clampedChapter
                 loadChapter()
             }
-            if let verse = nav.verse {
-                targetVerses = [verse]
-                targetVerseLocations = [(book.id, book.name, nav.chapter, verse)]
+            let verses = nav.verseSet.sorted()
+            if !verses.isEmpty {
+                currentVerse = verses[0]
+                setTargetVerseNumbers(verses, inChapter: clampedChapter)
             }
             closeSearch()
             return
@@ -218,11 +403,18 @@ final class BibleReaderViewModel: ObservableObject {
         }
     }
 
-    /// Tapping a live suggestion navigates immediately and closes search.
+    /// Tapping a live suggestion navigates immediately, highlighting the entire matched range
+    /// (e.g. searching "John 3:16-18" highlights verses 16, 17, and 18).
     func onSearchSuggestionTap(_ result: SearchResult) {
         suggestionTask?.cancel()
         searchTask?.cancel()
-        navigateTo(result.verse)
+        if searchSuggestions.count > 1 {
+            let matchedVerses = searchSuggestions.map(\.verse)
+            setTargetVerses(matchedVerses, focusedChapter: result.verse.chapter, focusedVerseNumber: result.verse.verseNumber)
+            navigateToLocation((result.verse.bookId, result.verse.bookName, result.verse.chapter, result.verse.verseNumber))
+        } else {
+            navigateTo(result.verse)
+        }
         closeSearch()
     }
 
@@ -230,10 +422,9 @@ final class BibleReaderViewModel: ObservableObject {
     /// If there are multiple search results, sets all of them as target verses.
     func onSearchResultTap(_ result: SearchResult) {
         suggestionTask?.cancel()
-        // If there are multiple results, set all as targets
         if searchResults.count > 1 {
-            setTargetVerses(searchResults.map { $0.verse })
-            // Navigate to the tapped verse
+            let matchedVerses = searchResults.map(\.verse)
+            setTargetVerses(matchedVerses, focusedChapter: result.verse.chapter, focusedVerseNumber: result.verse.verseNumber)
             navigateToLocation((result.verse.bookId, result.verse.bookName, result.verse.chapter, result.verse.verseNumber))
         } else {
             navigateTo(result.verse)
@@ -274,40 +465,57 @@ final class BibleReaderViewModel: ObservableObject {
         navigateToLocation(location)
     }
 
-    func setTargetVerses(_ verses: [Verse]) {
-        targetVerseLocations = verses.map { ($0.bookId, $0.bookName, $0.chapter, $0.verseNumber) }
+    func setTargetVerseNumbers(_ verseNumbers: [Int], inChapter chapter: Int) {
+        let uniqueSorted = Array(Set(verseNumbers)).sorted()
+        guard !uniqueSorted.isEmpty else {
+            clearTargetVerses()
+            return
+        }
+        targetChapter = chapter
+        targetVerses = Set(uniqueSorted)
+        targetVerseLocations = uniqueSorted.map { (book.id, book.name, chapter, $0) }
         currentTargetIndex = 0
+        updateContiguousRange(from: targetVerses)
+    }
 
-        // Group verses by chapter
-        var versesByChapter: [Int: Set<Int>] = [:]
-        for verse in verses {
-            if versesByChapter[verse.chapter] == nil {
-                versesByChapter[verse.chapter] = []
-            }
-            versesByChapter[verse.chapter]?.insert(verse.verseNumber)
-        }
+    func setTargetVerses(_ verses: [Verse], focusedChapter: Int? = nil, focusedVerseNumber: Int? = nil) {
+        targetVerseLocations = verses.map { ($0.bookId, $0.bookName, $0.chapter, $0.verseNumber) }
 
-        // Set target verses for current chapter (only if same book)
-        if let currentChapterVerses = versesByChapter[currentChapter] {
-            targetVerses = currentChapterVerses
+        if let focusedChapter, let focusedVerseNumber,
+           let idx = targetVerseLocations.firstIndex(where: {
+               $0.bookId == book.id && $0.chapter == focusedChapter && $0.verse == focusedVerseNumber
+           }) {
+            currentTargetIndex = idx
         } else {
-            targetVerses = []
+            currentTargetIndex = 0
         }
 
-        // Check if verses form a continuous range in current chapter
-        if let currentChapterVerses = versesByChapter[currentChapter], currentChapterVerses.count > 1 {
-            let sortedVerses = currentChapterVerses.sorted()
-            if let first = sortedVerses.first, let last = sortedVerses.last {
-                // Check if all verses in range are present
-                let expectedRange = Set(first...last)
-                if expectedRange == currentChapterVerses {
-                    targetVerseRange = (first, last)
-                }
-            }
+        // Only highlight verses that belong to this book and the current chapter
+        let currentChapterVerses = Set(
+            verses
+                .filter { $0.bookId == book.id && $0.chapter == currentChapter }
+                .map(\.verseNumber)
+        )
+        targetChapter = currentChapterVerses.isEmpty ? nil : currentChapter
+        targetVerses = currentChapterVerses
+        updateContiguousRange(from: currentChapterVerses)
+    }
+
+    private func updateContiguousRange(from verses: Set<Int>) {
+        guard verses.count > 1 else {
+            targetVerseRange = nil
+            return
+        }
+        let sorted = verses.sorted()
+        if let first = sorted.first, let last = sorted.last, Set(first...last) == verses {
+            targetVerseRange = (first, last)
+        } else {
+            targetVerseRange = nil
         }
     }
 
     func clearTargetVerses() {
+        targetChapter = nil
         targetVerses = []
         targetVerseRange = nil
         targetVerseLocations = []
@@ -324,23 +532,29 @@ final class BibleReaderViewModel: ObservableObject {
     private func navigateToLocation(_ location: (bookId: Int, bookName: String, chapter: Int, verse: Int)) {
         // Check if we need to switch books
         if location.bookId != book.id {
-            // Trigger book switch via callback
             if let targetBook = BibleRepository.allBooks.first(where: { $0.id == location.bookId }) {
-                onBookSwitchNeeded?(targetBook, location.chapter, location.verse)
+                let sameChapterVerses = targetVerseLocations
+                    .filter { $0.bookId == location.bookId && $0.chapter == location.chapter }
+                    .map(\.verse)
+                let versesToHighlight = sameChapterVerses.isEmpty ? [location.verse] : sameChapterVerses
+                onBookSwitchNeeded?(targetBook, location.chapter, versesToHighlight)
             }
             return
         }
 
-        // Same book, just navigate to chapter
+        // Same book, update chapter if needed and highlight all target verses in that chapter
         if location.chapter != currentChapter {
             currentChapter = location.chapter
             loadChapter()
-            // Update target verses for new chapter
-            let versesInChapter = targetVerseLocations.filter { $0.chapter == location.chapter && $0.bookId == book.id }
-            if !versesInChapter.isEmpty {
-                targetVerses = Set(versesInChapter.map { $0.verse })
-            }
         }
+        let versesInChapter = Set(
+            targetVerseLocations
+                .filter { $0.chapter == location.chapter && $0.bookId == book.id }
+                .map(\.verse)
+        )
+        targetChapter = location.chapter
+        targetVerses = versesInChapter.isEmpty ? [location.verse] : versesInChapter
+        updateContiguousRange(from: targetVerses)
     }
 
     private func clearSearch() {

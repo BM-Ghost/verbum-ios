@@ -8,9 +8,15 @@ final class PrayerRepository: ObservableObject {
     private let seeder: PrayerAssetSeeder
     private var prayerCache: [PrayerCategory: [Prayer]]? = nil
 
+    private static let sharedSeeder = PrayerAssetSeeder(modelContainer: VerbumDatabase.modelContainer)
+
     init(modelContext: ModelContext) {
         self.modelContext = modelContext
-        self.seeder = PrayerAssetSeeder(modelContext: modelContext)
+        if modelContext.container === VerbumDatabase.modelContainer {
+            self.seeder = Self.sharedSeeder
+        } else {
+            self.seeder = PrayerAssetSeeder(modelContainer: modelContext.container)
+        }
     }
 
     // MARK: - Seeding

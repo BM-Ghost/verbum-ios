@@ -84,7 +84,7 @@ struct BibleScreen: View {
             // Results / book list
             switch viewModel.state {
             case .loading:
-                VerbumLoadingView()
+                VerbumLoadingView(message: "Preparing Sacred Scripture…")
             case .error(let message):
                 VerbumErrorView(message: message) { Task { await viewModel.loadBooks() } }
             case .success:
@@ -94,6 +94,9 @@ struct BibleScreen: View {
                     bookListWithTabs
                 }
             }
+        }
+        .onAppear {
+            viewModel.refreshContinueReading()
         }
     }
 
@@ -153,6 +156,48 @@ struct BibleScreen: View {
 
     private var bookListWithTabs: some View {
         VStack(spacing: 0) {
+            if let resume = viewModel.continueReading {
+                Button {
+                    onSelectBook(resume.book, resume.chapter, resume.verse, nil)
+                } label: {
+                    HStack(spacing: VerbumSpacing.sm) {
+                        ZStack {
+                            Circle()
+                                .fill(colors.primary.opacity(0.14))
+                                .frame(width: 36, height: 36)
+                            Image(systemName: "bookmark.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(colors.primary)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("CONTINUE READING")
+                                .font(.system(size: 10, weight: .semibold))
+                                .tracking(1.2)
+                                .foregroundStyle(colors.primary)
+                            Text("\(resume.book.name) \(resume.chapter):\(resume.verse)")
+                                .font(VerbumTypography.titleSmall)
+                                .foregroundStyle(colors.onSurface)
+                        }
+                        Spacer()
+                        Image(systemName: "arrow.right.circle.fill")
+                            .font(.system(size: 22))
+                            .foregroundStyle(colors.primary)
+                    }
+                    .padding(.horizontal, VerbumSpacing.md)
+                    .padding(.vertical, VerbumSpacing.sm + 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: VerbumShapes.medium)
+                            .fill(colors.primaryContainer.opacity(0.45))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VerbumShapes.medium)
+                            .stroke(colors.primary.opacity(0.12), lineWidth: 1)
+                    )
+                }
+                .padding(.horizontal, VerbumSpacing.screenPadding)
+                .padding(.top, VerbumSpacing.md)
+            }
+
             Picker("Testament", selection: $viewModel.selectedTestament) {
                 Text("Old Testament").tag(Testament.old)
                 Text("New Testament").tag(Testament.new)

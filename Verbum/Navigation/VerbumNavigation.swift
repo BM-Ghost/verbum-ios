@@ -32,6 +32,7 @@ struct VerbumNavigation: View {
     @State private var biblePath = NavigationPath()
     @State private var prayerPath = NavigationPath()
     @StateObject private var communityViewModel = CommunityViewModel()
+    @StateObject private var missalViewModel = MissalViewModel()
     @State private var aiInitialPrompt: String?
 
     @EnvironmentObject private var seasonalState: SeasonalState
@@ -85,7 +86,17 @@ struct VerbumNavigation: View {
                 .tag(VerbumTab.bible)
 
                 NavigationStack {
-                    MissalScreen()
+                    MissalScreen(
+                        viewModel: missalViewModel,
+                        onOpenInBible: { book, chapter, verses in
+                            selectedTab = .bible
+                            biblePath.append(VerbumRoute.bibleReaderRange(book, chapter: chapter, verses: verses))
+                        },
+                        onReflectWithAI: { prompt in
+                            aiInitialPrompt = prompt
+                            showAiChat = true
+                        }
+                    )
                 }
                 .tabItem {
                     Label(VerbumTab.missal.title, systemImage: VerbumTab.missal.icon)
@@ -160,31 +171,55 @@ struct VerbumNavigation: View {
             BibleReaderScreen(book: book) { context in
                 aiInitialPrompt = context
                 showAiChat = true
+            } onBookSwitchNeeded: { newBook, chapter, verses in
+                path.wrappedValue.append(VerbumRoute.bibleReaderRange(newBook, chapter: chapter, verses: verses))
             }
         case .bibleReaderAt(let book, let chapter, let verse):
             BibleReaderScreen(book: book, initialChapter: chapter, initialVerse: verse) { context in
                 aiInitialPrompt = context
                 showAiChat = true
+            } onBookSwitchNeeded: { newBook, chapter, verses in
+                path.wrappedValue.append(VerbumRoute.bibleReaderRange(newBook, chapter: chapter, verses: verses))
+            }
+        case .bibleReaderRange(let book, let chapter, let verses):
+            BibleReaderScreen(book: book, initialChapter: chapter, initialTargetVerses: verses) { context in
+                aiInitialPrompt = context
+                showAiChat = true
+            } onBookSwitchNeeded: { newBook, chapter, verses in
+                path.wrappedValue.append(VerbumRoute.bibleReaderRange(newBook, chapter: chapter, verses: verses))
             }
         case .bibleReaderWithVerses(let book, let initialChapter, let verses):
             BibleReaderScreen(book: book, initialChapter: initialChapter, initialVerses: verses) { context in
                 aiInitialPrompt = context
                 showAiChat = true
-            } onBookSwitchNeeded: { newBook, chapter, verse in
-                biblePath.append(VerbumRoute.bibleReaderWithVerses(newBook, initialChapter: chapter, verses: verses))
+            } onBookSwitchNeeded: { newBook, chapter, targetVerses in
+                path.wrappedValue.append(VerbumRoute.bibleReaderRange(newBook, chapter: chapter, verses: targetVerses))
             }
         case .prayerDetail(let prayer):
             PrayerDetailScreen(prayer: prayer)
         case .aiChat(let prompt):
             AiChatScreen(initialPrompt: prompt)
         case .profile:
-            ProfileScreen(onBack: {
-                if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() }
-            }, onSettings: {}, onSignOut: {
-                if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() }
-            })
+            ProfileScreen(
+                onBack: {
+                    if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() }
+                },
+                onSettings: {},
+                onSignOut: {
+                    if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() }
+                },
+                onOpenBookmark: { book, chapter, verse in
+                    if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() }
+                    selectedTab = .bible
+                    biblePath.append(VerbumRoute.bibleReaderAt(book, chapter: chapter, verse: verse))
+                }
+            )
         case .calendar:
-            LiturgicalCalendarScreen()
+            LiturgicalCalendarScreen { selectedDate in
+                missalViewModel.selectDate(selectedDate)
+                if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() }
+                selectedTab = .missal
+            }
         case .auth:
             AuthScreen(onAuthenticated: {
                 if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() }
@@ -196,6 +231,7 @@ struct VerbumNavigation: View {
 enum VerbumRoute: Hashable {
     case bibleReader(BibleBook)
     case bibleReaderAt(BibleBook, chapter: Int, verse: Int)
+    case bibleReaderRange(BibleBook, chapter: Int, verses: [Int])
     case bibleReaderWithVerses(BibleBook, initialChapter: Int, verses: [Verse])
     case prayerDetail(Prayer)
     case aiChat(String)

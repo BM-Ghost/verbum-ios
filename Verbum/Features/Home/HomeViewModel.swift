@@ -3,30 +3,76 @@ import SwiftUI
 @MainActor
 final class HomeViewModel: ObservableObject {
     @Published var verseOfDay: (text: String, reference: String) = (
-        "\u{201C}In the beginning was the Word, and the Word was with God, and the Word was God.\u{201D}",
+        "In the beginning was the Word, and the Word was with God, and the Word was God.",
         "John 1:1"
     )
-    @Published var todaysMass: (title: String, firstReading: String, gospel: String) = (
-        "Wednesday of the 3rd Week of Easter",
-        "First Reading: Acts 8:1b-8",
-        "Gospel: John 6:35-40"
+    @Published var todaysMass: (
+        title: String,
+        subtitle: String?,
+        firstReading: String,
+        gospel: String,
+        color: LiturgicalColor,
+        rank: CelebrationRank
     )
     @Published var continueReading: (book: String, verse: String)?
     @Published var continueReadingPosition: (bookId: Int, chapter: Int, verse: Int)?
 
     private let bibleRepository: BibleRepository
+    private let missalRepository: MissalRepository
+    private var massLoadTask: Task<Void, Never>?
 
-    init(bibleRepository: BibleRepository? = nil) {
+    init(
+        bibleRepository: BibleRepository? = nil,
+        missalRepository: MissalRepository = .shared
+    ) {
         self.bibleRepository = bibleRepository ?? BibleRepository(modelContext: VerbumDatabase.modelContainer.mainContext)
-        Task { await loadContinueReading() }
+        self.missalRepository = missalRepository
+
+        let today = Date()
+        let localDay = LiturgicalCalendarEngine().getLiturgicalDay(date: today)
+        self.todaysMass = (
+            title: localDay.celebration,
+            subtitle: nil,
+            firstReading: "Loading today's First Reading…",
+            gospel: "Loading today's Gospel…",
+            color: localDay.liturgicalColor,
+            rank: localDay.rank
+        )
+
+        loadContinueReading()
+        loadTodaysMass()
     }
 
-    func loadContinueReading() async {
-        await bibleRepository.ensureSeeded()
+    func loadContinueReading() {
         guard let position = bibleRepository.lastReadPosition,
-              let book = bibleRepository.getBooks().first(where: { $0.id == position.bookId }) else { return }
+              let book = BibleRepository.allBooks.first(where: { $0.id == position.bookId }) else { return }
         continueReading = (book.name, "\(book.name) \(position.chapter):\(position.verse)")
         continueReadingPosition = (position.bookId, position.chapter, position.verse)
+    }
+
+    func loadTodaysMass() {
+        massLoadTask?.cancel()
+        massLoadTask = Task { [weak self] in
+            guard let self else { return }
+            let daily = await self.missalRepository.fetchDailyReadings(for: Date())
+            guard !Task.isCancelled else { return }
+
+            let first = daily.firstReading.map { "First Reading: \($0.reference)" } ?? "Tap to view today's readings"
+            let gospel = daily.gospel.map { "Gospel: \($0.reference)" } ?? daily.date
+
+            self.todaysMass = (
+                title: daily.primaryTitle,
+                subtitle: daily.liturgicalTitle,
+                firstReading: first,
+                gospel: gospel,
+                color: daily.liturgicalColor,
+                rank: daily.rank
+            )
+
+            if let highlight = self.missalRepository.gospelHighlight(from: daily) {
+                self.verseOfDay = highlight
+            }
+        }
     }
 
     func seasonEmoji(_ season: LiturgicalSeason) -> String {

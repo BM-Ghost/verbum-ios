@@ -1,6 +1,6 @@
 import Foundation
 
-struct BibleBook: Identifiable, Hashable {
+struct BibleBook: Identifiable, Hashable, Sendable {
     let id: Int
     let name: String
     let abbreviation: String
@@ -10,13 +10,13 @@ struct BibleBook: Identifiable, Hashable {
     var chapterCount: Int { totalChapters }
 }
 
-enum Testament: String, CaseIterable {
+enum Testament: String, CaseIterable, Sendable {
     case old = "Old Testament"
     case new = "New Testament"
     var displayName: String { rawValue }
 }
 
-struct Verse: Identifiable, Hashable {
+struct Verse: Identifiable, Hashable, Sendable {
     var id: String { "\(bookId)_\(chapter)_\(verseNumber)" }
     let bookId: Int
     let bookName: String
@@ -28,7 +28,7 @@ struct Verse: Identifiable, Hashable {
     var note: String? = nil
 }
 
-struct BibleCrossReference: Identifiable, Hashable {
+struct BibleCrossReference: Identifiable, Hashable, Sendable {
     var id: String { "\(fromBookId)_\(fromChapter)_\(fromVerse)_\(toBookId)_\(toChapter)_\(toVerseStart)" }
     let fromBookId: Int
     let fromChapter: Int
@@ -41,6 +41,6 @@ struct BibleCrossReference: Identifiable, Hashable {
     let votes: Int
 }
 
-enum VerseActionType: CaseIterable {
+enum VerseActionType: CaseIterable, Sendable {
     case bookmark, highlight, note, share, askAi
 }

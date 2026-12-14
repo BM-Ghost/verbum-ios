@@ -19,7 +19,7 @@ final class AiChatViewModel: ObservableObject {
         isLoading = true
 
         Task {
-            let response = await repository.sendMessage(text)
+            _ = await repository.sendMessage(text)
             messages = repository.getMessages()
             isLoading = false
         }

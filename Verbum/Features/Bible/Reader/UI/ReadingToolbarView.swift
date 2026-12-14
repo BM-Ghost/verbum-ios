@@ -77,9 +77,9 @@ struct ReadingToolbarView: View {
                     .frame(width: 36, height: 36)
             }
 
-            // Reading mode picker
+            // Reading mode picker (Scroll / Book / Article)
             Button { showModeMenu = true } label: {
-                Image(systemName: readingMode == .scroll ? "rectangle.3.group" : "book")
+                Image(systemName: readingMode.icon)
                     .font(.system(size: 16))
                     .foregroundStyle(theme.toolbarContent)
                     .frame(width: 36, height: 36)

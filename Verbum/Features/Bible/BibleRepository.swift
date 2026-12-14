@@ -17,9 +17,15 @@ final class BibleRepository: ObservableObject {
     // Track if refresh is in progress
     private var isRefreshing = false
 
+    private static let sharedSeeder = BibleAssetSeeder(modelContainer: VerbumDatabase.modelContainer)
+
     init(modelContext: ModelContext) {
         self.modelContext = modelContext
-        self.seeder = BibleAssetSeeder(modelContext: modelContext)
+        if modelContext.container === VerbumDatabase.modelContainer {
+            self.seeder = Self.sharedSeeder
+        } else {
+            self.seeder = BibleAssetSeeder(modelContainer: modelContext.container)
+        }
     }
 
     // MARK: - Seeding
@@ -65,7 +71,10 @@ final class BibleRepository: ObservableObject {
         }
 
         if verseCache.count > 24 { verseCache.removeAll() }
-        verseCache[key] = verses
+        // Only cache non-empty chapters so an early read during initial seeding never locks in an empty list
+        if !verses.isEmpty {
+            verseCache[key] = verses
+        }
         return verses
     }
 
@@ -95,10 +104,8 @@ final class BibleRepository: ObservableObject {
         isRefreshing = true
         
         do {
-            // Use background context to avoid blocking main thread
-            let backgroundContext = ModelContext(modelContext.container)
-            let backgroundSeeder = BibleAssetSeeder(modelContext: backgroundContext)
-            let count = try await backgroundSeeder.refreshDrcFromOnline()
+            // Runs on a dedicated background ModelContext inside BibleAssetSeeder
+            let count = try await seeder.refreshDrcFromOnline()
             // Clear cache AFTER refresh completes to force reload from updated database
             verseCache.removeAll()
             bookCache = nil
@@ -182,6 +189,41 @@ final class BibleRepository: ObservableObject {
         return !((try? modelContext.fetch(descriptor)) ?? []).isEmpty
     }
 
+    func getBookmarkedVerseIds(bookId: Int, chapter: Int) -> Set<String> {
+        let descriptor = FetchDescriptor<BookmarkEntity>(
+            predicate: #Predicate {
+                $0.bookId == bookId && $0.chapter == chapter
+            }
+        )
+        let entities = (try? modelContext.fetch(descriptor)) ?? []
+        return Set(entities.map { "\($0.bookId)_\($0.chapter)_\($0.verse)" })
+    }
+
+    func getAllBookmarks() -> [(book: BibleBook, chapter: Int, verse: Int, text: String)] {
+        let descriptor = FetchDescriptor<BookmarkEntity>(
+            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+        )
+        let entities = (try? modelContext.fetch(descriptor)) ?? []
+        let booksById = Dictionary(uniqueKeysWithValues: Self.allBooks.map { ($0.id, $0) })
+        return entities.compactMap { entity in
+            guard let book = booksById[entity.bookId] else { return nil }
+            let chapterVerses = getVerses(bookId: entity.bookId, chapter: entity.chapter)
+            let text = chapterVerses.first(where: { $0.verseNumber == entity.verse })?.text ?? ""
+            return (book, entity.chapter, entity.verse, text)
+        }
+    }
+
+    func bookmarkCount() -> Int {
+        (try? modelContext.fetchCount(FetchDescriptor<BookmarkEntity>())) ?? 0
+    }
+
+    func readingHistoryCount() -> Int {
+        let descriptor = FetchDescriptor<ReadingHistoryEntity>()
+        let entries = (try? modelContext.fetch(descriptor)) ?? []
+        let uniqueChapters = Set(entries.map { "\($0.bookId)_\($0.chapter)" })
+        return uniqueChapters.count
+    }
+
     // MARK: - Reading position persistence
 
     private struct ReadingPosition: Codable {
@@ -211,7 +253,7 @@ final class BibleRepository: ObservableObject {
     // MARK: - Static book list (fallback / for SearchBibleUseCase)
 
     // This is referenced by SearchBibleUseCase; keep it available.
-    static let john1Verses: [Verse] = [
+    nonisolated static let john1Verses: [Verse] = [
         Verse(bookId: 50, bookName: "John", chapter: 1, verseNumber: 1, text: "In the beginning was the Word, and the Word was with God, and the Word was God."),
         Verse(bookId: 50, bookName: "John", chapter: 1, verseNumber: 2, text: "He was in the beginning with God."),
         Verse(bookId: 50, bookName: "John", chapter: 1, verseNumber: 3, text: "All things were made through him, and without him was not any thing made that was made."),
@@ -228,7 +270,7 @@ final class BibleRepository: ObservableObject {
         Verse(bookId: 50, bookName: "John", chapter: 1, verseNumber: 14, text: "And the Word became flesh and dwelt among us, and we have seen his glory, glory as of the only Son from the Father, full of grace and truth."),
     ]
 
-    static let allBooks: [BibleBook] = {
+    nonisolated static let allBooks: [BibleBook] = {
         var books: [BibleBook] = []
         // Old Testament (Catholic Canon = 46 books)
         let ot: [(Int, String, String, Int)] = [

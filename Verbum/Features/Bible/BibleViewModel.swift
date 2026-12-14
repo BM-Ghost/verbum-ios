@@ -9,6 +9,7 @@ final class BibleViewModel: ObservableObject {
     @Published var selectedTestament: Testament = .old
     @Published var isRefreshingOnline = false
     @Published var onlineMessage: String?
+    @Published var continueReading: (book: BibleBook, chapter: Int, verse: Int)?
 
     private let repository: BibleRepository
     private let searchUseCase: SearchBibleUseCase
@@ -25,6 +26,16 @@ final class BibleViewModel: ObservableObject {
         state = .loading
         await repository.ensureSeeded()
         state = .success(repository.getBooks())
+        refreshContinueReading()
+    }
+
+    func refreshContinueReading() {
+        guard let pos = repository.lastReadPosition,
+              let book = BibleRepository.allBooks.first(where: { $0.id == pos.bookId }) else {
+            continueReading = nil
+            return
+        }
+        continueReading = (book, pos.chapter, pos.verse)
     }
 
     /// Books for the selected testament, name-filtered when not in search mode.

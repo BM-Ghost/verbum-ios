@@ -14,8 +14,6 @@ struct HomeScreen: View {
     let onNavigateToCommunity: () -> Void
     let onNavigateToCalendar: () -> Void
 
-    @State private var showContent = false
-
     var body: some View {
         GeometryReader { geometry in
             ScrollView {
@@ -25,49 +23,42 @@ struct HomeScreen: View {
                         .padding(.top, VerbumSpacing.sm)
                         .padding(.bottom, VerbumSpacing.xs)
 
-                    if showContent {
-                        VStack(spacing: VerbumSpacing.md) {
-                            // Hero: liturgical season + verse of the day, the emotional anchor
-                            heroCard
-                                .padding(.horizontal, VerbumSpacing.screenPadding)
-
-                            // Today's Mass — promoted, redesigned as the clear focal point.
-                            // (Bible / Missal / Prayer / Community / AI already live in the
-                            // bottom tab bar, so no duplicate in-page shortcuts are needed here.)
-                            todaysMassCard
-                                .padding(.horizontal, VerbumSpacing.screenPadding)
-
-                            // Daily Prayer and Continue Reading share a row so the full
-                            // picture is visible at a glance, with no scrolling required
-                            HStack(alignment: .top, spacing: VerbumSpacing.sm) {
-                                dailyPrayerCard
-                                if viewModel.continueReading != nil, viewModel.continueReadingPosition != nil {
-                                    continueReadingCard
-                                }
-                            }
+                    VStack(spacing: VerbumSpacing.md) {
+                        // Hero: liturgical season + verse of the day, the emotional anchor
+                        heroCard
                             .padding(.horizontal, VerbumSpacing.screenPadding)
 
-                            // Absorbs any leftover vertical space so the layout stays
-                            // balanced across screen sizes instead of leaving a dead
-                            // gap on taller devices — content still scrolls normally
-                            // on smaller devices where it doesn't fully fit
-                            Spacer(minLength: VerbumSpacing.lg)
+                        // Today's Mass — promoted, redesigned as the clear focal point.
+                        // (Bible / Missal / Prayer / Community / AI already live in the
+                        // bottom tab bar, so no duplicate in-page shortcuts are needed here.)
+                        todaysMassCard
+                            .padding(.horizontal, VerbumSpacing.screenPadding)
+
+                        // Daily Prayer and Continue Reading share a row so the full
+                        // picture is visible at a glance, with no scrolling required
+                        HStack(alignment: .top, spacing: VerbumSpacing.sm) {
+                            dailyPrayerCard
+                            if viewModel.continueReading != nil, viewModel.continueReadingPosition != nil {
+                                continueReadingCard
+                            }
                         }
-                        .padding(.top, VerbumSpacing.xs)
-                        .padding(.bottom, VerbumSpacing.lg)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                        .padding(.horizontal, VerbumSpacing.screenPadding)
+
+                        // Absorbs any leftover vertical space so the layout stays
+                        // balanced across screen sizes instead of leaving a dead
+                        // gap on taller devices — content still scrolls normally
+                        // on smaller devices where it doesn't fully fit
+                        Spacer(minLength: VerbumSpacing.lg)
                     }
+                    .padding(.top, VerbumSpacing.xs)
+                    .padding(.bottom, VerbumSpacing.lg)
                 }
                 .frame(minHeight: geometry.size.height, alignment: .top)
             }
         }
         .onAppear {
-            Task {
-                await viewModel.loadContinueReading()
-            }
-            withAnimation(.easeOut(duration: 0.6).delay(0.1)) {
-                showContent = true
-            }
+            viewModel.loadContinueReading()
+            viewModel.loadTodaysMass()
         }
     }
 
@@ -199,16 +190,43 @@ struct HomeScreen: View {
                         .tracking(1.5)
                         .foregroundStyle(colors.onPrimaryContainer.opacity(0.85))
                     Spacer()
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(liturgicalDotColor(viewModel.todaysMass.color))
+                            .frame(width: 8, height: 8)
+                            .overlay(
+                                Circle()
+                                    .stroke(
+                                        viewModel.todaysMass.color == .white ? colors.onPrimaryContainer.opacity(0.35) : Color.clear,
+                                        lineWidth: 0.8
+                                    )
+                            )
+                        Text(viewModel.todaysMass.rank.rawValue)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(colors.onPrimaryContainer.opacity(0.75))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(colors.surface.opacity(0.5)))
                     Image(systemName: "chevron.right")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(colors.onPrimaryContainer.opacity(0.55))
                 }
 
-                Text(viewModel.todaysMass.title)
-                    .font(VerbumTypography.titleSmall)
-                    .foregroundStyle(colors.onPrimaryContainer)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(viewModel.todaysMass.title)
+                        .font(VerbumTypography.titleSmall)
+                        .foregroundStyle(colors.onPrimaryContainer)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let subtitle = viewModel.todaysMass.subtitle {
+                        Text(subtitle)
+                            .font(VerbumTypography.bodySmall)
+                            .foregroundStyle(colors.onPrimaryContainer.opacity(0.72))
+                            .lineLimit(1)
+                    }
+                }
 
                 VStack(alignment: .leading, spacing: 4) {
                     massReadingRow(icon: "book.closed.fill", text: viewModel.todaysMass.firstReading)
@@ -246,6 +264,18 @@ struct HomeScreen: View {
                 .font(VerbumTypography.bodySmall)
                 .foregroundStyle(colors.onPrimaryContainer.opacity(0.75))
                 .lineLimit(1)
+        }
+    }
+
+    private func liturgicalDotColor(_ color: LiturgicalColor) -> Color {
+        switch color {
+        case .white: return .white
+        case .red: return Color(hex: 0xFFC62828)
+        case .green: return Color(hex: 0xFF2E7D32)
+        case .violet: return Color(hex: 0xFF6A1B9A)
+        case .rose: return Color(hex: 0xFFD81B60)
+        case .gold: return Color(hex: 0xFFD4A017)
+        case .black: return Color(hex: 0xFF212121)
         }
     }
 
