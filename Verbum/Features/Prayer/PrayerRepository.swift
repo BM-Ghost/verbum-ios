@@ -29,6 +29,12 @@ final class PrayerRepository: ObservableObject {
 
     func ensureSeeded() async {
         await seeder.seed()
+        if remotePrayers.isEmpty {
+            let cachedRemote = await feedService.loadCachedPrayers()
+            if !cachedRemote.isEmpty {
+                remotePrayers = cachedRemote
+            }
+        }
         prayerCache = nil
     }
 

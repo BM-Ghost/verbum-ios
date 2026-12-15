@@ -15,18 +15,20 @@ struct OpenPrayerFeedSource: Hashable, Sendable {
 }
 
 /// Offline-first client that aggregates supplementary Catholic prayers and novenas
-/// from open-source JSON feeds (e.g. `openPrayers` and `codexcommunion/prayer-collection`),
-/// caches them on disk (14-day TTL), and normalizes them into `Prayer` models.
-///
-/// Bundled prayers in `prayers.json` remain the authoritative offline foundation;
-/// remote entries are merged and deduplicated by normalized title so the app never blocks or duplicates.
+/// from open-source JSON feeds (`openPrayers` and `codexcommunion/prayer-collection`),
+/// stores them durably in Application Support (usable offline indefinitely),
+/// and performs conditional delta sync (ETag / Last-Modified + SHA-256) every 30 days
+/// so unchanged feeds are never overwritten.
 actor OpenPrayerFeedService {
 
     static let shared = OpenPrayerFeedService()
 
     private let session: URLSession
-    private let cacheDirectory: URL
-    private let diskTTL: TimeInterval = 14 * 24 * 60 * 60
+    private let storageDirectory: URL
+    private let legacyCachesDirectory: URL
+    private let metadataStore: SyncMetadataStore
+    /// Re-check upstream feeds online at most once every 30 days (unless user pulls to refresh).
+    private let updateCheckInterval: TimeInterval = 30 * 24 * 60 * 60
     private var memoryCache: [Prayer]?
     private var inFlightTask: Task<[Prayer], Never>?
 
@@ -60,7 +62,11 @@ actor OpenPrayerFeedService {
         return list
     }()
 
-    init(session: URLSession? = nil, cacheDirectory: URL? = nil) {
+    init(
+        session: URLSession? = nil,
+        cacheDirectory: URL? = nil,
+        metadataStore: SyncMetadataStore = .shared
+    ) {
         if let session {
             self.session = session
         } else {
@@ -69,23 +75,35 @@ actor OpenPrayerFeedService {
             config.timeoutIntervalForResource = 20
             self.session = URLSession(configuration: config)
         }
-
-        if let cacheDirectory {
-            self.cacheDirectory = cacheDirectory
-        } else {
-            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            self.cacheDirectory = base.appendingPathComponent("OpenPrayerFeeds", isDirectory: true)
-        }
+        self.storageDirectory = cacheDirectory ?? OfflineStoragePaths.persistentDirectory(named: "OpenPrayerFeeds")
+        self.legacyCachesDirectory = OfflineStoragePaths.legacyCachesDirectory(named: "OpenPrayerFeeds")
+        self.metadataStore = metadataStore
     }
 
-    /// Returns cached or freshly fetched supplementary prayers from open-source feeds.
-    /// Never throws; returns empty array gracefully if offline or upstream schema changes.
+    /// Loads any already-cached open-source prayers from disk without touching the network.
+    func loadCachedPrayers(sources: [OpenPrayerFeedSource] = OpenPrayerFeedService.defaultSources) -> [Prayer] {
+        if let memoryCache { return memoryCache }
+        var aggregated: [Prayer] = []
+        for source in sources {
+            if let data = loadPersistentData(sourceId: source.id) {
+                aggregated.append(contentsOf: Self.parse(data: data, source: source))
+            }
+        }
+        let deduped = Self.deduplicate(aggregated)
+        if !deduped.isEmpty {
+            memoryCache = deduped
+        }
+        return deduped
+    }
+
+    /// Returns cached or freshly synced supplementary prayers from open-source feeds.
+    /// Never overwrites disk cache when upstream returns 304 or identical SHA-256 bytes,
+    /// and never discards cached prayers when offline.
     func fetchSupplementaryPrayers(
         sources: [OpenPrayerFeedSource] = OpenPrayerFeedService.defaultSources,
         forceRefresh: Bool = false
     ) async -> [Prayer] {
-        if !forceRefresh, let memoryCache {
+        if !forceRefresh, let memoryCache, !(await anySourceDueForCheck(sources: sources)) {
             return memoryCache
         }
         if let inFlightTask {
@@ -95,7 +113,7 @@ actor OpenPrayerFeedService {
         let task = Task<[Prayer], Never> {
             var aggregated: [Prayer] = []
             for source in sources {
-                let items = await self.loadSource(source, forceRefresh: forceRefresh)
+                let items = await self.loadOrSyncSource(source, forceRefresh: forceRefresh)
                 aggregated.append(contentsOf: items)
             }
             return Self.deduplicate(aggregated)
@@ -107,57 +125,91 @@ actor OpenPrayerFeedService {
         return result
     }
 
-    // MARK: - Source Loading
+    // MARK: - Conditional Delta Source Loading
 
-    private func loadSource(_ source: OpenPrayerFeedSource, forceRefresh: Bool) async -> [Prayer] {
-        if !forceRefresh, let cachedData = loadFromDisk(sourceId: source.id) {
+    private func anySourceDueForCheck(sources: [OpenPrayerFeedSource]) async -> Bool {
+        for source in sources {
+            let key = metadataKey(for: source.id)
+            guard let meta = await metadataStore.metadata(for: key) else { return true }
+            if meta.needsOnlineCheck(interval: updateCheckInterval) { return true }
+        }
+        return false
+    }
+
+    private func loadOrSyncSource(_ source: OpenPrayerFeedSource, forceRefresh: Bool) async -> [Prayer] {
+        let metaKey = metadataKey(for: source.id)
+        let cachedData = loadPersistentData(sourceId: source.id)
+        var existingMeta = await metadataStore.metadata(for: metaKey)
+
+        // Backfill metadata hash for pre-existing disk cache without re-fetching
+        if let cachedData, existingMeta == nil {
+            let sha = ContentHash.sha256Hex(cachedData)
+            await metadataStore.recordUpdated(for: metaKey, sha256: sha)
+            existingMeta = await metadataStore.metadata(for: metaKey)
+        }
+
+        // If fresh within 30-day window and not forced, serve directly from disk with 0 network calls
+        if !forceRefresh, let cachedData, let existingMeta,
+           !existingMeta.needsOnlineCheck(interval: updateCheckInterval) {
             return Self.parse(data: cachedData, source: source)
         }
 
-        var request = URLRequest(url: source.url)
-        request.httpMethod = "GET"
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        // Conditional online sync check
+        let outcome = await ConditionalHTTPFetcher.fetch(
+            url: source.url,
+            accept: "application/json",
+            existingMetadata: existingMeta,
+            session: session
+        )
 
-        do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                return loadStaleFallback(source: source)
+        switch outcome {
+        case .notModified(let etag, let lastModified):
+            await metadataStore.recordCheckedUnchanged(for: metaKey, etag: etag, lastModified: lastModified)
+            if let cachedData {
+                return Self.parse(data: cachedData, source: source)
             }
+            return []
+
+        case .updated(let data, let sha256, let etag, let lastModified):
             let parsed = Self.parse(data: data, source: source)
             if !parsed.isEmpty {
-                saveToDisk(data: data, sourceId: source.id)
+                savePersistentData(data: data, sourceId: source.id)
+                await metadataStore.recordUpdated(for: metaKey, sha256: sha256, etag: etag, lastModified: lastModified)
+                return parsed
             }
-            return parsed
-        } catch {
-            return loadStaleFallback(source: source)
+            return cachedData.map { Self.parse(data: $0, source: source) } ?? []
+
+        case .unavailable:
+            // Offline: always serve durable cached prayers regardless of age
+            return cachedData.map { Self.parse(data: $0, source: source) } ?? []
         }
     }
 
-    private func loadStaleFallback(source: OpenPrayerFeedSource) -> [Prayer] {
-        let url = cacheFileURL(for: source.id)
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        return Self.parse(data: data, source: source)
+    private func metadataKey(for sourceId: String) -> String {
+        "open_prayer_feed_\(sourceId)"
     }
 
-    // MARK: - Disk Cache
+    // MARK: - Durable Disk Storage
 
     private func cacheFileURL(for sourceId: String) -> URL {
-        cacheDirectory.appendingPathComponent("\(sourceId).json")
+        storageDirectory.appendingPathComponent("\(sourceId).json")
     }
 
-    private func loadFromDisk(sourceId: String) -> Data? {
-        let url = cacheFileURL(for: sourceId)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-           let modified = attrs[.modificationDate] as? Date,
-           Date().timeIntervalSince(modified) > diskTTL {
-            return nil
+    private func loadPersistentData(sourceId: String) -> Data? {
+        let primary = cacheFileURL(for: sourceId)
+        if let data = try? Data(contentsOf: primary), !data.isEmpty {
+            return data
         }
-        return try? Data(contentsOf: url)
+        let legacy = legacyCachesDirectory.appendingPathComponent("\(sourceId).json")
+        if let data = try? Data(contentsOf: legacy), !data.isEmpty {
+            savePersistentData(data: data, sourceId: sourceId)
+            return data
+        }
+        return nil
     }
 
-    private func saveToDisk(data: Data, sourceId: String) {
-        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+    private func savePersistentData(data: Data, sourceId: String) {
+        try? FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
         try? data.write(to: cacheFileURL(for: sourceId), options: .atomic)
     }
 
@@ -178,7 +230,6 @@ actor OpenPrayerFeedService {
         }
     }
 
-    /// Parses `codexcommunion/prayer-collection` JSON payloads (`metadata` + `translations`).
     nonisolated static func parseCodexCommunion(_ root: Any, sourceName: String) -> [Prayer] {
         let items: [[String: Any]]
         if let array = root as? [[String: Any]] {
@@ -228,9 +279,7 @@ actor OpenPrayerFeedService {
         return result
     }
 
-    /// Parses `erickouassi/openPrayers` JSON shapes (basic prayers arrays/objects or Stations of the Cross).
     nonisolated static func parseOpenPrayers(_ root: Any, sourceId: String, sourceName: String) -> [Prayer] {
-        // Handle Stations of the Cross as a unified devotional prayer if station entries are detected
         if sourceId.contains("stations"), let stationsPrayer = parseStationsOfTheCross(root, sourceName: sourceName) {
             return [stationsPrayer]
         }
@@ -274,7 +323,6 @@ actor OpenPrayerFeedService {
         parseOpenPrayers(root, sourceId: sourceId, sourceName: sourceName)
     }
 
-    /// Merges remote prayers with an existing local collection without creating duplicates.
     nonisolated static func merge(local: [Prayer], remote: [Prayer]) -> [Prayer] {
         var seenTitles = Set(local.map { normalizedTitleKey($0.title) })
         var seenIds = Set(local.map(\.id))
@@ -293,7 +341,6 @@ actor OpenPrayerFeedService {
     }
 
     nonisolated static func normalizedTitleKey(_ title: String) -> String {
-        // Strip parenthetical Latin/subtitle qualifiers like "(Pater Noster)" before deduplicating
         let stripped = title.replacingOccurrences(of: #"\([^)]*\)"#, with: "", options: .regularExpression)
         let lowered = stripped.lowercased()
         let alphanumeric = lowered.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == " " }
@@ -345,7 +392,6 @@ actor OpenPrayerFeedService {
                     return array
                 }
             }
-            // Some openPrayers JSON files map prayer keys directly to objects or strings
             var collected: [[String: Any]] = []
             for (key, value) in dict {
                 if var subDict = value as? [String: Any] {

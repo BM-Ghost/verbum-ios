@@ -65,14 +65,14 @@ struct DailyReadings: Identifiable, Sendable {
     }
 }
 
-struct DailyCommentary: Hashable, Sendable {
+struct DailyCommentary: Hashable, Codable, Sendable {
     let title: String
     let author: String?
     let source: String?
     let text: String
 }
 
-struct MissalReading: Identifiable, Hashable, Sendable {
+struct MissalReading: Identifiable, Hashable, Codable, Sendable {
     let id: String
     let type: ReadingType
     let title: String
@@ -80,7 +80,7 @@ struct MissalReading: Identifiable, Hashable, Sendable {
     let text: String
 }
 
-enum ReadingType: String, CaseIterable, Sendable {
+enum ReadingType: String, CaseIterable, Codable, Sendable {
     case firstReading = "First Reading"
     case psalm = "Responsorial Psalm"
     case secondReading = "Second Reading"

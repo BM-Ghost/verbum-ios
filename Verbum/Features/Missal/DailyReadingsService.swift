@@ -1,12 +1,57 @@
 import Foundation
 
 /// Parsed daily Mass payload returned by the Evangelizo Reader v2 XML API.
-struct EvangelizoDayPayload: Sendable {
+struct EvangelizoDayPayload: Codable, Hashable, Sendable {
     let dateKey: String
     let liturgicalTitle: String?
     let saint: String?
     let readings: [MissalReading]
     let commentary: DailyCommentary?
+    let contentSha256: String
+
+    init(
+        dateKey: String,
+        liturgicalTitle: String?,
+        saint: String?,
+        readings: [MissalReading],
+        commentary: DailyCommentary?,
+        contentSha256: String? = nil
+    ) {
+        self.dateKey = dateKey
+        self.liturgicalTitle = liturgicalTitle
+        self.saint = saint
+        self.readings = readings
+        self.commentary = commentary
+        self.contentSha256 = contentSha256 ?? Self.computeCanonicalHash(
+            dateKey: dateKey,
+            liturgicalTitle: liturgicalTitle,
+            saint: saint,
+            readings: readings,
+            commentary: commentary
+        )
+    }
+
+    static func computeCanonicalHash(
+        dateKey: String,
+        liturgicalTitle: String?,
+        saint: String?,
+        readings: [MissalReading],
+        commentary: DailyCommentary?
+    ) -> String {
+        var canonical = "\(dateKey)|\(liturgicalTitle ?? "")|\(saint ?? "")"
+        for r in readings.sorted(by: { $0.type.sortOrder < $1.type.sortOrder }) {
+            canonical += "|\(r.type.storageKey)|\(r.reference)|\(r.text)"
+        }
+        if let c = commentary {
+            canonical += "|comment|\(c.title)|\(c.author ?? "")|\(c.text)"
+        }
+        return ContentHash.sha256Hex(canonical)
+    }
+}
+
+enum DailyReadingsFetchResult: Sendable {
+    case notModified(etag: String?, lastModified: String?)
+    case updated(payload: EvangelizoDayPayload, etag: String?, lastModified: String?)
 }
 
 enum DailyReadingsServiceError: LocalizedError, Sendable {
@@ -28,13 +73,13 @@ enum DailyReadingsServiceError: LocalizedError, Sendable {
 
 /// Fetches real Catholic daily Mass readings (First Reading, Responsorial Psalm,
 /// Second Reading on Sundays/Solemnities, Gospel, Saint, and Patristic Reflection)
-/// over HTTPS from the Evangelizo Reader v2 XML endpoint.
+/// over HTTPS from the Evangelizo Reader v2 XML endpoint with conditional HTTP support.
 actor DailyReadingsService {
 
     static let shared = DailyReadingsService()
 
     private let session: URLSession
-    private var inFlightRequests: [String: Task<EvangelizoDayPayload, Error>] = [:]
+    private var inFlightRequests: [String: Task<DailyReadingsFetchResult, Error>] = [:]
 
     init(session: URLSession? = nil) {
         if let session {
@@ -49,22 +94,37 @@ actor DailyReadingsService {
 
     /// Fetches daily readings for `date` (within ±30 days of today).
     func fetchReadings(for date: Date) async throws -> EvangelizoDayPayload {
+        switch try await fetchReadingsConditional(for: date, existingMetadata: nil) {
+        case .updated(let payload, _, _):
+            return payload
+        case .notModified:
+            throw DailyReadingsServiceError.parsingFailed
+        }
+    }
+
+    /// Conditional fetch using stored ETag / Last-Modified / SHA-256 so unchanged days are never overwritten.
+    func fetchReadingsConditional(
+        for date: Date,
+        existingMetadata: ResourceSyncMetadata?
+    ) async throws -> DailyReadingsFetchResult {
         let key = LiturgicalCalendarService.dateKey(for: date)
         let compactDate = key.replacingOccurrences(of: "-", with: "")
 
-        if let existing = inFlightRequests[compactDate] {
+        if existingMetadata == nil, let existing = inFlightRequests[compactDate] {
             return try await existing.value
         }
 
-        let task = Task<EvangelizoDayPayload, Error> {
-            try await self.performFetch(dateKey: key, compactDate: compactDate)
+        let task = Task<DailyReadingsFetchResult, Error> {
+            try await self.performFetch(dateKey: key, compactDate: compactDate, existingMetadata: existingMetadata)
         }
-        inFlightRequests[compactDate] = task
+        if existingMetadata == nil {
+            inFlightRequests[compactDate] = task
+        }
 
         do {
-            let payload = try await task.value
+            let result = try await task.value
             inFlightRequests[compactDate] = nil
-            return payload
+            return result
         } catch {
             inFlightRequests[compactDate] = nil
             throw error
@@ -73,14 +133,25 @@ actor DailyReadingsService {
 
     // MARK: - Private
 
-    private func performFetch(dateKey: String, compactDate: String) async throws -> EvangelizoDayPayload {
+    private func performFetch(
+        dateKey: String,
+        compactDate: String,
+        existingMetadata: ResourceSyncMetadata?
+    ) async throws -> DailyReadingsFetchResult {
         guard let url = URL(string: "https://feed.evangelizo.org/v2/reader.php?date=\(compactDate)&lang=AM&type=xml") else {
             throw DailyReadingsServiceError.networkError
         }
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/xml, text/xml", forHTTPHeaderField: "Accept")
+        if let etag = existingMetadata?.etag, !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        if let lastModified = existingMetadata?.lastModified, !lastModified.isEmpty {
+            request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
+        }
 
         let data: Data
         let response: URLResponse
@@ -90,7 +161,16 @@ actor DailyReadingsService {
             throw DailyReadingsServiceError.networkError
         }
 
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+        guard let http = response as? HTTPURLResponse else {
+            throw DailyReadingsServiceError.networkError
+        }
+        let newEtag = http.value(forHTTPHeaderField: "ETag")
+        let newLastModified = http.value(forHTTPHeaderField: "Last-Modified")
+
+        if http.statusCode == 304 {
+            return .notModified(etag: newEtag, lastModified: newLastModified)
+        }
+        guard (200...299).contains(http.statusCode) else {
             throw DailyReadingsServiceError.networkError
         }
 
@@ -105,7 +185,11 @@ actor DailyReadingsService {
             throw DailyReadingsServiceError.parsingFailed
         }
 
-        return buildPayload(dateKey: dateKey, fields: fields)
+        let payload = buildPayload(dateKey: dateKey, fields: fields)
+        if let storedSha = existingMetadata?.contentSha256, storedSha == payload.contentSha256 {
+            return .notModified(etag: newEtag, lastModified: newLastModified)
+        }
+        return .updated(payload: payload, etag: newEtag, lastModified: newLastModified)
     }
 
     private func buildPayload(dateKey: String, fields: [String: String]) -> EvangelizoDayPayload {
@@ -194,18 +278,13 @@ actor DailyReadingsService {
 
     // MARK: - Text & Reference Formatting
 
-    /// Converts European scripture punctuation (e.g. `Num 24,2-7.15-17a.`, `Ps 25(24),4-5ab.6.`)
-    /// into clean English notation (`Num 24:2-7, 15-17a`, `Ps 25:4-5ab, 6`).
     static func formatReference(_ raw: String) -> String {
         var ref = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while ref.hasSuffix(".") {
             ref.removeLast()
         }
-        // Remove alternate Septuagint psalm numbering like "25(24)" -> "25"
         ref = ref.replacingOccurrences(of: #"\(\d+\)"#, with: "", options: .regularExpression)
-        // Replace chapter,verse comma with colon (e.g. "24,2-7" -> "24:2-7")
         ref = ref.replacingOccurrences(of: #"(\d+),(\d+)"#, with: "$1:$2", options: .regularExpression)
-        // Replace verse-separator periods with ", " (e.g. "2-7.15-17a" -> "2-7, 15-17a")
         ref = ref.replacingOccurrences(of: #"\.(?=\d)"#, with: ", ", options: .regularExpression)
         return ref.trimmingCharacters(in: .whitespacesAndNewlines)
     }

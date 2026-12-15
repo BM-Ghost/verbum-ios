@@ -1,24 +1,31 @@
 import Foundation
 
 /// Fetches and caches Roman Catholic liturgical calendar data from the
-/// Liturgical Calendar API (LitCal v5) with a 3-tier cache (memory → disk → network)
-/// and seamless offline fallback to `LiturgicalCalendarEngine`.
+/// Liturgical Calendar API (LitCal v5) with durable offline storage (Application Support,
+/// never discarded when offline) and conditional delta updates (ETag / Last-Modified + SHA-256).
 actor LiturgicalCalendarService {
 
     static let shared = LiturgicalCalendarService()
 
     private let session: URLSession
     private let localEngine = LiturgicalCalendarEngine()
-    private let cacheDirectory: URL
+    private let storageDirectory: URL
+    private let legacyCachesDirectory: URL
+    private let metadataStore: SyncMetadataStore
 
     /// year -> ["YYYY-MM-DD": LiturgicalDay]
     private var memoryCache: [Int: [String: LiturgicalDay]] = [:]
     private var inFlightYears: [Int: Task<[String: LiturgicalDay], Error>] = [:]
 
-    /// Disk cache time-to-live (30 days — liturgical calendar for a year rarely changes).
-    private let diskTTL: TimeInterval = 30 * 24 * 60 * 60
+    /// Online update check cadence: 30 days (full-year liturgical data rarely changes; cached data
+    /// remains usable indefinitely while offline without ever expiring).
+    private let updateCheckInterval: TimeInterval = 30 * 24 * 60 * 60
 
-    init(session: URLSession? = nil) {
+    init(
+        session: URLSession? = nil,
+        storageDirectory: URL? = nil,
+        metadataStore: SyncMetadataStore = .shared
+    ) {
         if let session {
             self.session = session
         } else {
@@ -27,16 +34,16 @@ actor LiturgicalCalendarService {
             config.timeoutIntervalForResource = 25
             self.session = URLSession(configuration: config)
         }
-
-        let baseCaches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        self.cacheDirectory = baseCaches.appendingPathComponent("LitCal", isDirectory: true)
+        self.storageDirectory = storageDirectory ?? OfflineStoragePaths.persistentDirectory(named: "LitCal")
+        self.legacyCachesDirectory = OfflineStoragePaths.legacyCachesDirectory(named: "LitCal")
+        self.metadataStore = metadataStore
     }
 
     // MARK: - Public API
 
-    /// Returns the authoritative `LiturgicalDay` for `date` from LitCal (cached by year),
-    /// falling back to `LiturgicalCalendarEngine` if offline and uncached.
+    /// Returns the authoritative `LiturgicalDay` for `date` from cached LitCal data (offline-first),
+    /// syncing updates online only when due or forced, and falling back to `LiturgicalCalendarEngine`
+    /// if offline and uncached.
     func liturgicalDay(for date: Date, forceRefresh: Bool = false) async -> LiturgicalDay {
         let year = Calendar.current.component(.year, from: date)
         let key = Self.dateKey(for: date)
@@ -48,14 +55,35 @@ actor LiturgicalCalendarService {
     }
 
     /// Returns all cached or freshly fetched days for an entire civil year (`"YYYY-MM-DD" -> LiturgicalDay`).
+    /// Cached disk data is NEVER discarded when offline; online checks only overwrite when upstream changed.
     func calendar(forYear year: Int, forceRefresh: Bool = false) async throws -> [String: LiturgicalDay] {
+        let metaKey = metadataKey(for: year)
+
         if !forceRefresh, let cached = memoryCache[year] {
+            if let meta = await metadataStore.metadata(for: metaKey),
+               meta.needsOnlineCheck(interval: updateCheckInterval) {
+                Task(priority: .utility) { [weak self] in
+                    _ = try? await self?.checkForYearUpdate(year: year)
+                }
+            }
             return cached
         }
 
-        if !forceRefresh, let diskData = loadFromDisk(year: year),
+        if !forceRefresh, let diskData = loadPersistentData(year: year),
            let parsed = try? parseYearResponse(data: diskData) {
             memoryCache[year] = parsed
+            let existingMeta = await metadataStore.metadata(for: metaKey)
+            if existingMeta == nil {
+                // Backfill metadata hash without re-downloading
+                await metadataStore.recordUpdated(
+                    for: metaKey,
+                    sha256: ContentHash.sha256Hex(diskData)
+                )
+            } else if existingMeta?.needsOnlineCheck(interval: updateCheckInterval) == true {
+                Task(priority: .utility) { [weak self] in
+                    _ = try? await self?.checkForYearUpdate(year: year)
+                }
+            }
             return parsed
         }
 
@@ -64,10 +92,7 @@ actor LiturgicalCalendarService {
         }
 
         let task = Task<[String: LiturgicalDay], Error> {
-            let data = try await self.fetchYearFromNetwork(year: year)
-            let parsed = try self.parseYearResponse(data: data)
-            self.saveToDisk(data: data, year: year)
-            return parsed
+            try await self.fetchOrConfirmYear(year: year)
         }
         inFlightYears[year] = task
 
@@ -78,7 +103,28 @@ actor LiturgicalCalendarService {
             return result
         } catch {
             inFlightYears[year] = nil
+            // If network failed during a forced refresh, serve existing disk cache gracefully
+            if let fallbackData = loadPersistentData(year: year),
+               let parsed = try? parseYearResponse(data: fallbackData) {
+                memoryCache[year] = parsed
+                return parsed
+            }
             throw error
+        }
+    }
+
+    /// Ensures the current civil year (and next year when within 45 days of year-end) is cached
+    /// for 30+ days of offline use. Only writes if missing or genuinely updated upstream.
+    func syncCalendarWindow(around date: Date = Date()) async {
+        let cal = Calendar.current
+        let currentYear = cal.component(.year, from: date)
+        _ = try? await calendar(forYear: currentYear, forceRefresh: false)
+
+        if let futureDate = cal.date(byAdding: .day, value: 45, to: date) {
+            let futureYear = cal.component(.year, from: futureDate)
+            if futureYear != currentYear {
+                _ = try? await calendar(forYear: futureYear, forceRefresh: false)
+            }
         }
     }
 
@@ -87,43 +133,104 @@ actor LiturgicalCalendarService {
         LiturgicalCalendarEngine().getLiturgicalDay(date: date)
     }
 
-    // MARK: - Networking
+    // MARK: - Conditional Delta Networking
 
-    private func fetchYearFromNetwork(year: Int) async throws -> Data {
-        guard let url = URL(string: "https://litcal.johnromanodorazio.com/api/v5/calendar/nation/US/\(year)?year_type=CIVIL") else {
-            throw URLError(.badURL)
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("en", forHTTPHeaderField: "Accept-Language")
+    @discardableResult
+    private func checkForYearUpdate(year: Int) async throws -> Bool {
+        let metaKey = metadataKey(for: year)
+        let existingMeta = await metadataStore.metadata(for: metaKey)
+        guard let url = yearURL(for: year) else { return false }
 
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw URLError(.badServerResponse)
+        let outcome = await ConditionalHTTPFetcher.fetch(
+            url: url,
+            accept: "application/json",
+            extraHeaders: ["Accept-Language": "en"],
+            existingMetadata: existingMeta,
+            session: session
+        )
+
+        switch outcome {
+        case .notModified(let etag, let lastModified):
+            await metadataStore.recordCheckedUnchanged(for: metaKey, etag: etag, lastModified: lastModified)
+            return false
+        case .updated(let data, let sha256, let etag, let lastModified):
+            let parsed = try parseYearResponse(data: data)
+            savePersistentData(data: data, year: year)
+            memoryCache[year] = parsed
+            await metadataStore.recordUpdated(for: metaKey, sha256: sha256, etag: etag, lastModified: lastModified)
+            return true
+        case .unavailable:
+            return false
         }
-        return data
     }
 
-    // MARK: - Disk Cache
+    private func fetchOrConfirmYear(year: Int) async throws -> [String: LiturgicalDay] {
+        let metaKey = metadataKey(for: year)
+        let existingMeta = await metadataStore.metadata(for: metaKey)
+        guard let url = yearURL(for: year) else { throw URLError(.badURL) }
+
+        let outcome = await ConditionalHTTPFetcher.fetch(
+            url: url,
+            accept: "application/json",
+            extraHeaders: ["Accept-Language": "en"],
+            existingMetadata: existingMeta,
+            session: session
+        )
+
+        switch outcome {
+        case .notModified(let etag, let lastModified):
+            await metadataStore.recordCheckedUnchanged(for: metaKey, etag: etag, lastModified: lastModified)
+            if let existing = memoryCache[year] { return existing }
+            if let diskData = loadPersistentData(year: year) {
+                return try parseYearResponse(data: diskData)
+            }
+            throw URLError(.cannotLoadFromNetwork)
+
+        case .updated(let data, let sha256, let etag, let lastModified):
+            let parsed = try parseYearResponse(data: data)
+            savePersistentData(data: data, year: year)
+            await metadataStore.recordUpdated(for: metaKey, sha256: sha256, etag: etag, lastModified: lastModified)
+            return parsed
+
+        case .unavailable:
+            if let diskData = loadPersistentData(year: year),
+               let parsed = try? parseYearResponse(data: diskData) {
+                return parsed
+            }
+            throw URLError(.notConnectedToInternet)
+        }
+    }
+
+    private func yearURL(for year: Int) -> URL? {
+        URL(string: "https://litcal.johnromanodorazio.com/api/v5/calendar/nation/US/\(year)?year_type=CIVIL")
+    }
+
+    private func metadataKey(for year: Int) -> String {
+        "litcal_us_\(year)"
+    }
+
+    // MARK: - Durable Disk Storage (Never Expires Offline)
 
     private func cacheFileURL(for year: Int) -> URL {
-        cacheDirectory.appendingPathComponent("litcal_us_\(year).json")
+        storageDirectory.appendingPathComponent("litcal_us_\(year).json")
     }
 
-    private func loadFromDisk(year: Int) -> Data? {
-        let url = cacheFileURL(for: year)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-           let modified = attrs[.modificationDate] as? Date,
-           Date().timeIntervalSince(modified) > diskTTL {
-            return nil
+    private func loadPersistentData(year: Int) -> Data? {
+        let primary = cacheFileURL(for: year)
+        if let data = try? Data(contentsOf: primary), !data.isEmpty {
+            return data
         }
-        return try? Data(contentsOf: url)
+        // Migrate transparently from legacy Caches/LitCal if present
+        let legacy = legacyCachesDirectory.appendingPathComponent("litcal_us_\(year).json")
+        if let data = try? Data(contentsOf: legacy), !data.isEmpty {
+            savePersistentData(data: data, year: year)
+            return data
+        }
+        return nil
     }
 
-    private func saveToDisk(data: Data, year: Int) {
-        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+    private func savePersistentData(data: Data, year: Int) {
+        try? FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
         try? data.write(to: cacheFileURL(for: year), options: .atomic)
     }
 
@@ -134,7 +241,6 @@ actor LiturgicalCalendarService {
         var eventsByDay: [String: [LitCalEventDTO]] = [:]
 
         for event in decoded.litcal {
-            // Exclude evening vigil masses so the day's actual daytime celebration takes precedence
             if event.isVigilMass == true { continue }
             guard let key = Self.dateKey(fromISO: event.date) else { continue }
             eventsByDay[key, default: []].append(event)
@@ -154,7 +260,6 @@ actor LiturgicalCalendarService {
     private func resolveDay(date: Date, events: [LitCalEventDTO]) -> LiturgicalDay? {
         guard !events.isEmpty else { return nil }
 
-        // Highest liturgical grade wins as the primary celebration
         let sorted = events.sorted { lhs, rhs in
             if lhs.grade != rhs.grade { return lhs.grade > rhs.grade }
             return (lhs.eventIdx ?? Int.max) < (rhs.eventIdx ?? Int.max)

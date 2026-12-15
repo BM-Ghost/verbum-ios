@@ -77,13 +77,41 @@ actor BibleAssetSeeder {
 
     func refreshDrcFromOnline() async throws -> Int {
         let url = URL(string: "https://raw.githubusercontent.com/scrollmapper/bible_databases/2025/formats/csv/DRC.csv")!
-        let (data, response) = try await URLSession.shared.data(from: url)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        let metaKey = "bible_drc_online_csv"
+        let existingMeta = await SyncMetadataStore.shared.metadata(for: metaKey)
+        let outcome = await ConditionalHTTPFetcher.fetch(
+            url: url,
+            accept: "text/csv, text/plain",
+            existingMetadata: existingMeta,
+            session: .shared
+        )
+
+        let data: Data
+        let newSha: String
+        let etag: String?
+        let lastModified: String?
+
+        switch outcome {
+        case .notModified(let newEtag, let newLastMod):
+            await SyncMetadataStore.shared.recordCheckedUnchanged(for: metaKey, etag: newEtag, lastModified: newLastMod)
+            return 0
+        case .updated(let fetchedData, let sha, let newEtag, let newLastMod):
+            data = fetchedData
+            newSha = sha
+            etag = newEtag
+            lastModified = newLastMod
+        case .unavailable:
+            throw URLError(.notConnectedToInternet)
+        }
+
         guard let csv = String(data: data, encoding: .utf8) else { throw URLError(.cannotDecodeContentData) }
 
-        let newDataHash = csv.hash
-        let storedHash = UserDefaults.standard.string(forKey: Self.onlineDataHashKey)
-        if storedHash == String(newDataHash) {
+        // Also compare against bundled DRC.csv hash so we never overwrite identical bundled verses
+        if let bundledURL = Bundle.main.url(forResource: "DRC", withExtension: "csv"),
+           let bundledData = try? Data(contentsOf: bundledURL),
+           ContentHash.sha256Hex(bundledData) == newSha {
+            await SyncMetadataStore.shared.recordUpdated(for: metaKey, sha256: newSha, etag: etag, lastModified: lastModified)
+            UserDefaults.standard.set(newSha, forKey: Self.onlineDataHashKey)
             return 0
         }
 
@@ -128,7 +156,8 @@ actor BibleAssetSeeder {
         }
 
         try context.save()
-        UserDefaults.standard.set(String(newDataHash), forKey: Self.onlineDataHashKey)
+        await SyncMetadataStore.shared.recordUpdated(for: metaKey, sha256: newSha, etag: etag, lastModified: lastModified)
+        UserDefaults.standard.set(newSha, forKey: Self.onlineDataHashKey)
         UserDefaults.standard.set(Self.currentVersion, forKey: Self.versionKey)
 
         return newVerses.count

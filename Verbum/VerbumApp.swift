@@ -4,6 +4,7 @@ import SwiftData
 @main
 struct VerbumApp: App {
     @StateObject private var seasonalState = SeasonalState()
+    @Environment(\.scenePhase) private var scenePhase
     private let bibleRepository = BibleRepository(modelContext: VerbumDatabase.modelContainer.mainContext)
     private let prayerRepository = PrayerRepository(modelContext: VerbumDatabase.modelContainer.mainContext)
 
@@ -12,10 +13,21 @@ struct VerbumApp: App {
             RootThemedView()
                 .environmentObject(seasonalState)
                 .task(priority: .utility) {
-                    // Seed Bible & Prayer data off the main thread on app startup for offline availability
-                    async let bibleSeed: Void = bibleRepository.ensureSeeded()
-                    async let prayerSeed: Void = prayerRepository.ensureSeeded()
-                    _ = await (bibleSeed, prayerSeed)
+                    // Seed once if needed and quietly maintain a 30-day offline horizon via delta sync
+                    await OfflineSyncCoordinator.shared.syncIfNeeded(
+                        bibleRepository: bibleRepository,
+                        prayerRepository: prayerRepository
+                    )
+                }
+                .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase == .active {
+                        Task(priority: .utility) {
+                            await OfflineSyncCoordinator.shared.syncIfNeeded(
+                                bibleRepository: bibleRepository,
+                                prayerRepository: prayerRepository
+                            )
+                        }
+                    }
                 }
         }
     }
