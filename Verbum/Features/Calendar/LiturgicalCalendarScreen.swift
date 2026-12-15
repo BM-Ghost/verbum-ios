@@ -2,11 +2,19 @@ import SwiftUI
 
 struct LiturgicalCalendarScreen: View {
     @StateObject private var viewModel = CalendarViewModel()
-    @Environment(\.verbumColors) private var colors
+    @Environment(\.colorScheme) private var colorScheme
 
     var onOpenMissalForDate: ((Date) -> Void)? = nil
 
     private let weekdaySymbols = Calendar.current.shortStandaloneWeekdaySymbols
+
+    private var activeSeason: LiturgicalSeason {
+        viewModel.selectedDay.season
+    }
+
+    private var colors: VerbumColorScheme {
+        LiturgicalThemeEngine.colorScheme(for: activeSeason, isDark: colorScheme == .dark)
+    }
 
     var body: some View {
         ScrollView {
@@ -214,6 +222,11 @@ struct LiturgicalCalendarScreen: View {
         }
         .navigationTitle("Liturgical Calendar")
         .navigationBarTitleDisplayMode(.inline)
+        .background(colors.background.ignoresSafeArea())
+        .environment(\.verbumColors, colors)
+        .environment(\.liturgicalSeason, activeSeason)
+        .tint(colors.primary)
+        .animation(.easeInOut(duration: 0.3), value: activeSeason)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Today") {

@@ -2,12 +2,20 @@ import SwiftUI
 
 struct MissalScreen: View {
     @ObservedObject private var viewModel: MissalViewModel
-    @Environment(\.verbumColors) private var colors
+    @Environment(\.colorScheme) private var colorScheme
 
     var onOpenInBible: ((BibleBook, Int, [Int]) -> Void)? = nil
     var onReflectWithAI: ((String) -> Void)? = nil
 
     @State private var showDatePickerSheet = false
+
+    private var activeSeason: LiturgicalSeason {
+        viewModel.selectedSeason
+    }
+
+    private var colors: VerbumColorScheme {
+        LiturgicalThemeEngine.colorScheme(for: activeSeason, isDark: colorScheme == .dark)
+    }
 
     private static let shortWeekdayFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -47,8 +55,16 @@ struct MissalScreen: View {
                 readingsContent(readings)
             }
         }
+        .background(colors.background.ignoresSafeArea())
+        .environment(\.verbumColors, colors)
+        .environment(\.liturgicalSeason, activeSeason)
+        .tint(colors.primary)
+        .animation(.easeInOut(duration: 0.3), value: activeSeason)
         .sheet(isPresented: $showDatePickerSheet) {
             datePickerSheet
+                .environment(\.verbumColors, colors)
+                .environment(\.liturgicalSeason, activeSeason)
+                .tint(colors.primary)
         }
     }
 

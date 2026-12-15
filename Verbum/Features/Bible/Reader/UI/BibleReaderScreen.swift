@@ -308,7 +308,11 @@ struct BibleReaderScreen: View {
                     viewModel.navigateToCrossReference(ref)
                 },
                 onAskAi: {
-                    onAskAi("Please explain \(verse.bookName) \(verse.chapter):\(verse.verseNumber): \(verse.text)")
+                    let prompt = "Please explain \(verse.bookName) \(verse.chapter):\(verse.verseNumber): \(verse.text)"
+                    selectedVerse = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        onAskAi(prompt)
+                    }
                 },
                 onDismiss: { selectedVerse = nil }
             )
@@ -547,7 +551,6 @@ private struct VerseActionsSheet: View {
                         icon: "sparkles",
                         action: {
                             onAskAi()
-                            onDismiss()
                         }
                     )
                 }

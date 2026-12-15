@@ -37,7 +37,17 @@ struct VerbumNavigation: View {
     @State private var aiInitialPrompt: String?
 
     @EnvironmentObject private var seasonalState: SeasonalState
-    @Environment(\.verbumColors) private var colors
+    @Environment(\.verbumColors) private var defaultColors
+    @Environment(\.colorScheme) private var colorScheme
+
+    /// Adapts tab bar & FAB accent color while browsing another liturgical season in the Missal,
+    /// and automatically reverts to the default current season color as soon as the user exits Missal.
+    private var activeColors: VerbumColorScheme {
+        if selectedTab == .missal && missalPath.isEmpty {
+            return LiturgicalThemeEngine.colorScheme(for: missalViewModel.selectedSeason, isDark: colorScheme == .dark)
+        }
+        return defaultColors
+    }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -139,25 +149,35 @@ struct VerbumNavigation: View {
                 }
                 .tag(VerbumTab.community)
             }
-            .tint(colors.primary)
+            .tint(activeColors.primary)
 
             // AI FAB
             Button { showAiChat = true } label: {
                 Image(systemName: "sparkles")
                     .font(VerbumTypography.headlineSmall)
-                    .foregroundStyle(colors.onPrimary)
+                    .foregroundStyle(activeColors.onPrimary)
                     .frame(width: 56, height: 56)
                     .background(
-                        Circle().fill(colors.primary)
-                            .shadow(color: colors.primary.opacity(0.3), radius: 8, y: 4)
+                        Circle().fill(activeColors.primary)
+                            .shadow(color: activeColors.primary.opacity(0.3), radius: 8, y: 4)
                     )
             }
             .offset(y: -30)
+        }
+        .animation(.easeInOut(duration: 0.3), value: missalViewModel.selectedSeason)
+        .animation(.easeInOut(duration: 0.25), value: selectedTab)
+        .onChange(of: selectedTab) { oldTab, newTab in
+            // When exiting the Missal tab, restore Missal to today's default liturgical season.
+            if oldTab == .missal && newTab != .missal && !missalViewModel.isTodaySelected {
+                missalViewModel.goToToday()
+            }
         }
         .sheet(isPresented: $showAiChat) {
             NavigationStack {
                 AiChatScreen(initialPrompt: aiInitialPrompt)
             }
+            .environment(\.verbumColors, activeColors)
+            .tint(activeColors.primary)
         }
         .onChange(of: showAiChat) { _, newValue in
             if !newValue {

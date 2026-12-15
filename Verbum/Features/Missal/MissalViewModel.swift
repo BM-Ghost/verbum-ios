@@ -30,6 +30,14 @@ final class MissalViewModel: ObservableObject {
         Calendar.current.isDateInToday(selectedDate)
     }
 
+    /// Liturgical season for the currently browsed Missal date (used to adapt the Missal screen theme).
+    var selectedSeason: LiturgicalSeason {
+        if case .success(let readings) = state {
+            return readings.season
+        }
+        return liturgicalDay(for: selectedDate).season
+    }
+
     func loadReadings(forceRefresh: Bool = false) {
         loadTask?.cancel()
         isCommentaryExpanded = false
