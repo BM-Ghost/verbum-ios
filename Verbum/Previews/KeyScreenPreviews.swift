@@ -36,6 +36,7 @@ private let previewPrayer = Prayer(
             onNavigateToMissal: {},
             onNavigateToAiChat: {},
             onNavigateToPrayer: {},
+            onOpenPrayer: { _ in },
             onNavigateToProfile: {},
             onNavigateToCommunity: {},
             onNavigateToCalendar: {}

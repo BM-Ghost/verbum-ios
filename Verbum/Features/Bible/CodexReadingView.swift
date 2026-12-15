@@ -12,6 +12,8 @@ struct CodexReadingView: View {
     let bookmarkedVerses: Set<String>
     var targetVerses: Set<Int> = []
     var targetVerseRange: (start: Int, end: Int)? = nil
+    var focusedTargetVerse: Int? = nil
+    var scrollTriggerCounter: Int = 0
     let onVerseTap: (Verse) -> Void
     let onChapterChange: (Int) -> Void
 
@@ -213,6 +215,9 @@ struct CodexReadingView: View {
                 syncChapterChange(pages: pages)
             }
             .onChange(of: targetVerses) { _, _ in
+                jumpToTargetVersePage(pages: pages)
+            }
+            .onChange(of: scrollTriggerCounter) { _, _ in
                 jumpToTargetVersePage(pages: pages)
             }
             .onChange(of: pages.count) { _, newCount in
@@ -586,7 +591,7 @@ struct CodexReadingView: View {
     }
 
     private func jumpToTargetVersePage(pages: [[Verse]]) {
-        guard let firstTarget = targetVerses.sorted().first else { return }
+        guard let firstTarget = focusedTargetVerse ?? targetVerses.sorted().first else { return }
         if let idx = pages.firstIndex(where: { page in
             page.contains(where: { $0.verseNumber == firstTarget })
         }) {

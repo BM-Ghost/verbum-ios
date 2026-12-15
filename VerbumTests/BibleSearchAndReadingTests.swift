@@ -112,4 +112,21 @@ final class BibleSearchAndReadingTests: XCTestCase {
         XCTAssertEqual(position?.chapter, 2)
         XCTAssertEqual(position?.verse, 7)
     }
+
+    func testMultiVerseSearchGroupsIntoNavigableSegments() {
+        let repository = makeRepository()
+        let useCase = SearchBibleUseCase(repository: repository)
+
+        let commaResults = useCase.search(query: "John 1:1-3, 14")
+        let commaSegments = ScriptureTargetSegment.from(verses: commaResults.map(\.verse))
+        XCTAssertEqual(commaSegments.count, 2)
+        XCTAssertEqual(commaSegments[0].verses, [1, 2, 3])
+        XCTAssertEqual(commaSegments[1].verses, [14])
+
+        let semicolonResults = useCase.search(query: "John 1:1-2; John 1:14")
+        let semicolonSegments = ScriptureTargetSegment.from(verses: semicolonResults.map(\.verse))
+        XCTAssertEqual(semicolonSegments.count, 2)
+        XCTAssertEqual(semicolonSegments[0].verses, [1, 2])
+        XCTAssertEqual(semicolonSegments[1].verses, [14])
+    }
 }

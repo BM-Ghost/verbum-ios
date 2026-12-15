@@ -164,22 +164,35 @@ final class SearchBibleUseCase {
 
     // MARK: - Reference parsing
 
-    /// Parses comma-separated or multi-segment references, including lectionary continuation segments
-    /// like `"Num 24:2-7, 15-17a"`, `"Ps 25:4-5ab, 6, 7bc, 8-9"`, or `"John 1:1-5, John 3:16-18"`.
+    /// Parses comma- or semicolon-separated multi-segment references, including lectionary continuation segments
+    /// like `"Num 24:2-7, 15-17a"`, `"Ps 25:4-5ab, 6, 7bc, 8-9"`, `"John 1:1-5, John 3:16-18"`,
+    /// or cross-book references like `"John 19:1; Isaiah 53:4-5"`.
     func parseMultiReference(_ input: String) -> MultiScriptureRef? {
         let normalized = Self.normalizeReferenceInput(input)
-        let parts = normalized.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        let parts = normalized
+            .split(whereSeparator: { $0 == "," || $0 == ";" })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
         guard parts.count > 1 else { return nil }
 
         var refs: [ScriptureRef] = []
         var lastBook: String?
         var lastChapter: Int?
 
-        for part in parts where !part.isEmpty {
+        for part in parts {
             if let full = parseReference(part) {
                 refs.append(full)
                 lastBook = full.book
                 lastChapter = full.chapter
+            } else if let book = lastBook,
+                      let chCont = parseChapterVerseSegment(part) {
+                lastChapter = chCont.chapter
+                refs.append(ScriptureRef(
+                    book: book,
+                    chapter: chCont.chapter,
+                    verseStart: chCont.start,
+                    verseEnd: chCont.end
+                ))
             } else if let book = lastBook, let chapter = lastChapter,
                       let continuation = parseVerseSegment(part) {
                 refs.append(ScriptureRef(
@@ -192,6 +205,26 @@ final class SearchBibleUseCase {
         }
 
         return refs.isEmpty ? nil : MultiScriptureRef(refs: refs)
+    }
+
+    /// Parses a chapter:verse continuation segment such as `"2:10-11"` or `"3:16"`.
+    private func parseChapterVerseSegment(_ segment: String) -> (chapter: Int, start: Int, end: Int)? {
+        let clean = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let regex = try? NSRegularExpression(pattern: #"^(\d+)\s*:\s*(\d+)(?:\s*[-–—]\s*(\d+))?$"#),
+              let m = regex.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
+              let rCh = Range(m.range(at: 1), in: clean),
+              let r1 = Range(m.range(at: 2), in: clean),
+              let chapter = Int(clean[rCh]),
+              let start = Int(clean[r1]),
+              chapter >= 1, start >= 1 else {
+            return nil
+        }
+        if m.range(at: 3).location != NSNotFound,
+           let r2 = Range(m.range(at: 3), in: clean),
+           let end = Int(clean[r2]) {
+            return (chapter, start, max(start, end))
+        }
+        return (chapter, start, start)
     }
 
     func parseReference(_ input: String) -> ScriptureRef? {

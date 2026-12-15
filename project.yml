@@ -34,3 +34,12 @@ targets:
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: com.verbum.tests
       GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Verbum:
+    build:
+      targets:
+        Verbum: all
+        VerbumTests: [test]
+    test:
+      targets:
+        - VerbumTests

@@ -6,12 +6,18 @@ final class PrayerRepository: ObservableObject {
 
     private let modelContext: ModelContext
     private let seeder: PrayerAssetSeeder
+    private let feedService: OpenPrayerFeedService
     private var prayerCache: [PrayerCategory: [Prayer]]? = nil
+    private var remotePrayers: [Prayer] = []
 
     private static let sharedSeeder = PrayerAssetSeeder(modelContainer: VerbumDatabase.modelContainer)
 
-    init(modelContext: ModelContext) {
+    init(
+        modelContext: ModelContext,
+        feedService: OpenPrayerFeedService = .shared
+    ) {
         self.modelContext = modelContext
+        self.feedService = feedService
         if modelContext.container === VerbumDatabase.modelContainer {
             self.seeder = Self.sharedSeeder
         } else {
@@ -19,14 +25,27 @@ final class PrayerRepository: ObservableObject {
         }
     }
 
-    // MARK: - Seeding
+    // MARK: - Seeding & Remote Open-Source Sync
 
     func ensureSeeded() async {
         await seeder.seed()
         prayerCache = nil
     }
 
+    /// Fetches supplementary prayers/novenas from open-source JSON feeds (offline-first with disk cache)
+    /// and merges them without duplicating bundled prayers.
+    func syncOpenSourceFeeds(forceRefresh: Bool = false) async {
+        let fetched = await feedService.fetchSupplementaryPrayers(forceRefresh: forceRefresh)
+        remotePrayers = fetched
+        prayerCache = nil
+    }
+
     // MARK: - Queries
+
+    func getAllPrayers() -> [Prayer] {
+        let grouped = getPrayersByCategory()
+        return PrayerCategory.allCases.flatMap { grouped[$0] ?? [] }
+    }
 
     func getPrayersByCategory() -> [PrayerCategory: [Prayer]] {
         if let cached = prayerCache { return cached }
@@ -34,18 +53,20 @@ final class PrayerRepository: ObservableObject {
             sortBy: [SortDescriptor(\.orderIndex)]
         )
         let entities = (try? modelContext.fetch(descriptor)) ?? []
+        let localPrayers: [Prayer]
         if entities.isEmpty {
-            // Fallback to static seed while DB is populating
-            return Self.staticPrayers
+            localPrayers = PrayerCategory.allCases.flatMap { Self.staticPrayers[$0] ?? [] }
+        } else {
+            localPrayers = entities.map { mapEntity($0) }
         }
+
+        let merged = remotePrayers.isEmpty
+            ? localPrayers
+            : OpenPrayerFeedService.merge(local: localPrayers, remote: remotePrayers)
+
         var result: [PrayerCategory: [Prayer]] = [:]
-        for entity in entities {
-            let cat = PrayerCategory(rawValue: entity.category.capitalized)
-                ?? categoryFromSlug(entity.category)
-            var prayers = result[cat] ?? []
-            prayers.append(Prayer(id: entity.id, title: entity.title, category: cat,
-                                  text: entity.text, latinText: entity.latinText))
-            result[cat] = prayers
+        for prayer in merged {
+            result[prayer.category, default: []].append(prayer)
         }
         prayerCache = result
         return result
@@ -55,24 +76,57 @@ final class PrayerRepository: ObservableObject {
         let descriptor = FetchDescriptor<PrayerEntity>(
             predicate: #Predicate { $0.id == id }
         )
-        guard let entity = (try? modelContext.fetch(descriptor))?.first else {
-            return getPrayersByCategory().values.flatMap { $0 }.first(where: { $0.id == id })
+        if let entity = (try? modelContext.fetch(descriptor))?.first {
+            return mapEntity(entity)
         }
-        let cat = categoryFromSlug(entity.category)
-        return Prayer(id: entity.id, title: entity.title, category: cat,
-                      text: entity.text, latinText: entity.latinText)
+        return getAllPrayers().first(where: { $0.id == id })
     }
 
     // MARK: - Helpers
 
-    private func categoryFromSlug(_ slug: String) -> PrayerCategory {
-        switch slug.lowercased() {
-        case "rosary":   return .rosary
-        case "morning":  return .morning
-        case "evening":  return .evening
-        case "saints":   return .saints
-        default:         return .devotion
-        }
+    private func mapEntity(_ entity: PrayerEntity) -> Prayer {
+        let cat = PrayerCategory(rawValue: entity.category.capitalized)
+            ?? PrayerCategory.fromSlug(entity.category)
+        let themes = entity.themesRaw
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let scriptureBooks = entity.scriptureBooksRaw
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let novenaDays: [NovenaDay] = {
+            guard let json = entity.novenaDaysJSON,
+                  let data = json.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([NovenaDay].self, from: data) else {
+                return []
+            }
+            return decoded.sorted { $0.dayNumber < $1.dayNumber }
+        }()
+        let rosaryMysteries: [RosaryMystery] = {
+            guard let json = entity.rosaryMysteriesJSON,
+                  let data = json.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([RosaryMystery].self, from: data) else {
+                return []
+            }
+            return decoded.sorted { $0.number < $1.number }
+        }()
+
+        return Prayer(
+            id: entity.id,
+            title: entity.title,
+            category: cat,
+            text: entity.text,
+            latinText: entity.latinText,
+            seasonRecommendation: LiturgicalSeason.parseOptional(entity.seasonRecommendation),
+            themes: themes,
+            scriptureBooks: scriptureBooks,
+            novenaDays: novenaDays,
+            rosaryMysteries: rosaryMysteries,
+            feastMonth: entity.feastMonth,
+            feastDay: entity.feastDay,
+            source: entity.source
+        )
     }
 
     // MARK: - Static fallback (mirrors prayers.json content)

@@ -11,6 +11,7 @@ struct BibleReaderScreen: View {
 
     let onAskAi: (String) -> Void
     let onBookSwitchNeeded: ((BibleBook, Int, [Int]) -> Void)?
+    let onPassageSwitchNeeded: (([ScriptureTargetSegment], Int) -> Void)?
 
     init(
         book: BibleBook,
@@ -18,10 +19,20 @@ struct BibleReaderScreen: View {
         initialVerse: Int? = nil,
         initialTargetVerses: [Int]? = nil,
         initialVerses: [Verse]? = nil,
+        initialSegments: [ScriptureTargetSegment]? = nil,
+        initialSegmentIndex: Int = 0,
         onAskAi: @escaping (String) -> Void = { _ in },
-        onBookSwitchNeeded: ((BibleBook, Int, [Int]) -> Void)? = nil
+        onBookSwitchNeeded: ((BibleBook, Int, [Int]) -> Void)? = nil,
+        onPassageSwitchNeeded: (([ScriptureTargetSegment], Int) -> Void)? = nil
     ) {
-        if let verses = initialVerses, !verses.isEmpty {
+        if let segments = initialSegments, !segments.isEmpty {
+            _viewModel = StateObject(wrappedValue: BibleReaderViewModel(
+                book: book,
+                initialChapter: initialChapter,
+                initialSegments: segments,
+                initialSegmentIndex: initialSegmentIndex
+            ))
+        } else if let verses = initialVerses, !verses.isEmpty {
             _viewModel = StateObject(wrappedValue: BibleReaderViewModel(book: book, initialChapter: initialChapter, initialVerse: initialVerse, initialVerses: verses))
         } else if let targetNumbers = initialTargetVerses, !targetNumbers.isEmpty {
             _viewModel = StateObject(wrappedValue: BibleReaderViewModel(book: book, initialChapter: initialChapter, initialTargetVerses: targetNumbers))
@@ -30,6 +41,7 @@ struct BibleReaderScreen: View {
         }
         self.onAskAi = onAskAi
         self.onBookSwitchNeeded = onBookSwitchNeeded
+        self.onPassageSwitchNeeded = onPassageSwitchNeeded
     }
 
     var body: some View {
@@ -87,6 +99,8 @@ struct BibleReaderScreen: View {
                             targetChapter: viewModel.targetChapter,
                             targetVerses: viewModel.targetVerses,
                             targetVerseRange: viewModel.targetVerseRange,
+                            focusedTargetVerse: viewModel.focusedTargetVerse,
+                            scrollTriggerCounter: viewModel.scrollTriggerCounter,
                             onTargetVerseConsumed: { viewModel.onTargetVerseConsumed() },
                             onVerseTap: { verse in
                                 viewModel.loadCrossReferences(for: verse)
@@ -111,6 +125,8 @@ struct BibleReaderScreen: View {
                             bookmarkedVerses: viewModel.bookmarkedVerses,
                             targetVerses: viewModel.targetVerses,
                             targetVerseRange: viewModel.targetVerseRange,
+                            focusedTargetVerse: viewModel.focusedTargetVerse,
+                            scrollTriggerCounter: viewModel.scrollTriggerCounter,
                             onVerseTap: { verse in
                                 viewModel.loadCrossReferences(for: verse)
                                 selectedVerse = verse
@@ -133,41 +149,86 @@ struct BibleReaderScreen: View {
             }
             }
 
-            // Floating navigation controls for target verses
-            if !viewModel.targetVerseLocations.isEmpty {
-                VStack(spacing: 8) {
-                    // Previous verse button
-                    Button(action: { viewModel.goToPreviousTargetVerse() }) {
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(theme.accentColor)
-                            .frame(width: 50, height: 50)
-                            .background(
-                                Circle()
-                                    .fill(theme.toolbarBackground)
-                                    .shadow(color: Color.black.opacity(0.15), radius: 8, x: 0, y: 4)
-                            )
+            // Floating navigation bar for highlighted target passage(s)
+            if let activeSegment = viewModel.activeTargetSegment {
+                HStack(spacing: 8) {
+                    if viewModel.targetSegments.count > 1 {
+                        Button(action: { viewModel.goToPreviousTargetVerse() }) {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(theme.accentColor)
+                                .frame(width: 34, height: 34)
+                                .background(Circle().fill(theme.accentColor.opacity(0.12)))
+                        }
+                        .disabled(!viewModel.hasPreviousTargetVerse())
+                        .opacity(viewModel.hasPreviousTargetVerse() ? 1 : 0.35)
+                        .accessibilityLabel("Previous highlighted verse")
                     }
-                    .disabled(!viewModel.hasPreviousTargetVerse())
-                    .opacity(viewModel.hasPreviousTargetVerse() ? 1 : 0.4)
 
-                    // Next verse button
-                    Button(action: { viewModel.goToNextTargetVerse() }) {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(theme.accentColor)
-                            .frame(width: 50, height: 50)
-                            .background(
-                                Circle()
-                                    .fill(theme.toolbarBackground)
-                                    .shadow(color: Color.black.opacity(0.15), radius: 8, x: 0, y: 4)
-                            )
+                    Button {
+                        viewModel.scrollTriggerCounter &+= 1
+                    } label: {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(activeSegment.label)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(theme.textColor)
+                                .lineLimit(1)
+                            if viewModel.targetSegments.count > 1 {
+                                Text("Passage \(viewModel.currentTargetIndex + 1) of \(viewModel.targetSegments.count)")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(theme.textColor.opacity(0.65))
+                            }
+                        }
                     }
-                    .disabled(!viewModel.hasNextTargetVerse())
-                    .opacity(viewModel.hasNextTargetVerse() ? 1 : 0.4)
+
+                    if let nextSeg = viewModel.nextTargetSegment {
+                        Button(action: { viewModel.goToNextTargetVerse() }) {
+                            HStack(spacing: 4) {
+                                Text("Next: \(nextSeg.bookId == viewModel.book.id ? nextSeg.shortLabel : nextSeg.label)")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 11, weight: .bold))
+                            }
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(theme.accentColor))
+                        }
+                        .accessibilityLabel("Go to next verse \(nextSeg.label)")
+                    } else if viewModel.targetSegments.count > 1 {
+                        Button(action: { viewModel.clearTargetVerses() }) {
+                            Text("Done")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(theme.accentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(Capsule().fill(theme.accentColor.opacity(0.12)))
+                        }
+                    } else {
+                        Button(action: { viewModel.clearTargetVerses() }) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(theme.textColor.opacity(0.6))
+                                .frame(width: 28, height: 28)
+                                .background(Circle().fill(theme.textColor.opacity(0.08)))
+                        }
+                        .accessibilityLabel("Dismiss verse highlight")
+                    }
                 }
-                .padding(.trailing, 20)
-                .padding(.bottom, 100)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    Capsule()
+                        .fill(theme.toolbarBackground)
+                        .shadow(color: Color.black.opacity(0.16), radius: 10, x: 0, y: 4)
+                )
+                .overlay(
+                    Capsule()
+                        .stroke(theme.accentColor.opacity(0.18), lineWidth: 1)
+                )
+                .padding(.trailing, 16)
+                .padding(.bottom, 92)
             }
         }
         .background(theme.pageBackground)
@@ -175,6 +236,9 @@ struct BibleReaderScreen: View {
         .onAppear {
             viewModel.onBookSwitchNeeded = { newBook, chapter, verses in
                 onBookSwitchNeeded?(newBook, chapter, verses)
+            }
+            viewModel.onPassageSwitchNeeded = { segments, nextIndex in
+                onPassageSwitchNeeded?(segments, nextIndex)
             }
             viewModel.saveCurrentPosition()
         }

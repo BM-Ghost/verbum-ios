@@ -10,6 +10,13 @@ private struct PrayerJSON: Codable {
     let text: String
     let latinText: String?
     let seasonRecommendation: String?
+    let themes: [String]?
+    let scriptureBooks: [String]?
+    let novenaDays: [NovenaDay]?
+    let rosaryMysteries: [RosaryMystery]?
+    let feastMonth: Int?
+    let feastDay: Int?
+    let source: String?
     let orderIndex: Int
 }
 
@@ -20,11 +27,11 @@ private struct PrayersFileJSON: Codable {
 
 // MARK: - PrayerAssetSeeder
 
-/// Seeds the SwiftData store with the complete Catholic prayer collection.
+/// Seeds the SwiftData store with the complete Catholic prayer & novena collection.
 /// Re-seeds whenever `PRAYER_SEED_VERSION` bumps.
 actor PrayerAssetSeeder {
 
-    static let currentVersion = 2
+    static let currentVersion = 5
     private static let versionKey = "PRAYER_SEED_VERSION"
 
     private let modelContainer: ModelContainer
@@ -67,7 +74,20 @@ actor PrayerAssetSeeder {
 
         try? context.delete(model: PrayerEntity.self)
 
+        let encoder = JSONEncoder()
         for prayer in file.prayers {
+            let novenaJSON: String? = {
+                guard let days = prayer.novenaDays, !days.isEmpty,
+                      let encoded = try? encoder.encode(days) else { return nil }
+                return String(data: encoded, encoding: .utf8)
+            }()
+
+            let rosaryJSON: String? = {
+                guard let mysteries = prayer.rosaryMysteries, !mysteries.isEmpty,
+                      let encoded = try? encoder.encode(mysteries) else { return nil }
+                return String(data: encoded, encoding: .utf8)
+            }()
+
             let entity = PrayerEntity(
                 id: prayer.id,
                 title: prayer.title,
@@ -75,7 +95,14 @@ actor PrayerAssetSeeder {
                 text: prayer.text,
                 latinText: prayer.latinText,
                 seasonRecommendation: prayer.seasonRecommendation,
-                orderIndex: prayer.orderIndex
+                orderIndex: prayer.orderIndex,
+                themesRaw: (prayer.themes ?? []).joined(separator: ","),
+                scriptureBooksRaw: (prayer.scriptureBooks ?? []).joined(separator: ","),
+                novenaDaysJSON: novenaJSON,
+                rosaryMysteriesJSON: rosaryJSON,
+                feastMonth: prayer.feastMonth,
+                feastDay: prayer.feastDay,
+                source: prayer.source ?? "Traditional"
             )
             context.insert(entity)
         }

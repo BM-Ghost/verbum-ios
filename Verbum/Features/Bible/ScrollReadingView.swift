@@ -13,6 +13,8 @@ struct ScrollReadingView: View {
     let targetChapter: Int?
     let targetVerses: Set<Int>
     let targetVerseRange: (start: Int, end: Int)?
+    let focusedTargetVerse: Int?
+    let scrollTriggerCounter: Int
     let onTargetVerseConsumed: () -> Void
     let onVerseTap: (Verse) -> Void
     let onVisiblePositionChange: (Int, Int) -> Void
@@ -38,6 +40,8 @@ struct ScrollReadingView: View {
         targetChapter: Int? = nil,
         targetVerses: Set<Int> = [],
         targetVerseRange: (start: Int, end: Int)? = nil,
+        focusedTargetVerse: Int? = nil,
+        scrollTriggerCounter: Int = 0,
         onTargetVerseConsumed: @escaping () -> Void = {},
         onVerseTap: @escaping (Verse) -> Void,
         onVisiblePositionChange: @escaping (Int, Int) -> Void = { _, _ in },
@@ -55,6 +59,8 @@ struct ScrollReadingView: View {
         self.targetChapter = targetChapter
         self.targetVerses = targetVerses
         self.targetVerseRange = targetVerseRange
+        self.focusedTargetVerse = focusedTargetVerse
+        self.scrollTriggerCounter = scrollTriggerCounter
         self.onTargetVerseConsumed = onTargetVerseConsumed
         self.onVerseTap = onVerseTap
         self.onVisiblePositionChange = onVisiblePositionChange
@@ -357,30 +363,25 @@ struct ScrollReadingView: View {
             )
         }
         .coordinateSpace(name: "reader-scroll")
-        .onChange(of: targetVerses) { _, newTargets in
-            if let firstTarget = newTargets.sorted().first {
-                let targetChap = targetChapter ?? chapter
-                targetVerseVisible = true
-                withAnimation(.easeInOut(duration: reduceMotion ? 0 : 0.35)) {
-                    proxy.scrollTo(VersePosition(chapter: targetChap, verse: firstTarget), anchor: .center)
-                }
-            } else {
+        .task(id: scrollTriggerKey) {
+            guard let focusVerse = resolvedFocusVerse else {
                 targetVerseVisible = false
+                return
+            }
+            let targetChap = targetChapter ?? chapter
+            let hasTargetChapter = chapterSections.contains { $0.chapter == targetChap && !$0.verses.isEmpty }
+            guard hasTargetChapter else { return }
+
+            let targetPos = VersePosition(chapter: targetChap, verse: focusVerse)
+            // Yield briefly so LazyVStack finishes initial layout before scrolling to offscreen verses
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { return }
+            targetVerseVisible = true
+            withAnimation(.easeInOut(duration: reduceMotion ? 0 : 0.35)) {
+                proxy.scrollTo(targetPos, anchor: .center)
             }
         }
         .onPreferenceChange(VerseFramePreferenceKey.self) { frames in
-            if !targetVerseVisible, let firstTarget = targetVerses.sorted().first {
-                let targetPos = VersePosition(chapter: targetChapter ?? chapter, verse: firstTarget)
-                if frames[targetPos] != nil {
-                    targetVerseVisible = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                        withAnimation(.easeInOut(duration: reduceMotion ? 0 : 0.4)) {
-                            proxy.scrollTo(targetPos, anchor: .center)
-                        }
-                    }
-                }
-            }
-
             let screenMiddle = currentViewport / 2
             var closestPos: VersePosition?
             var closestDistance: CGFloat = .infinity
@@ -507,6 +508,17 @@ struct ScrollReadingView: View {
     }
 
     // MARK: - Helpers
+
+    private var resolvedFocusVerse: Int? {
+        focusedTargetVerse ?? targetVerses.sorted().first
+    }
+
+    private var scrollTriggerKey: String {
+        let chap = targetChapter ?? chapter
+        let focus = resolvedFocusVerse ?? 0
+        let firstSectionCount = chapterSections.first?.verses.count ?? 0
+        return "\(scrollTriggerCounter)_\(chap)_\(focus)_\(chapterSections.count)_\(firstSectionCount)"
+    }
 
     private func isTargetVerse(_ verse: Verse) -> Bool {
         if let targetChapter, verse.chapter != targetChapter {

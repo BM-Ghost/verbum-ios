@@ -224,6 +224,55 @@ final class BibleRepository: ObservableObject {
         return uniqueChapters.count
     }
 
+    /// Aggregates recent Bible reading history and bookmarked verses into a local
+    /// `UserReadingProfile` for contextual prayer and novena recommendations.
+    func buildUserReadingProfile(
+        historyLimit: Int = 60,
+        bookmarkLimit: Int = 25,
+        now: Date = Date()
+    ) -> UserReadingProfile {
+        let booksById = Dictionary(uniqueKeysWithValues: Self.allBooks.map { ($0.id, $0.name) })
+
+        var historyDescriptor = FetchDescriptor<ReadingHistoryEntity>(
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+        historyDescriptor.fetchLimit = historyLimit
+        let historyEntities = (try? modelContext.fetch(historyDescriptor)) ?? []
+        let historySignals: [ReadingHistorySignal] = historyEntities.compactMap { entity in
+            guard let bookName = booksById[entity.bookId] else { return nil }
+            return ReadingHistorySignal(
+                bookName: bookName,
+                chapter: entity.chapter,
+                verse: entity.lastVerse,
+                timestamp: entity.timestamp
+            )
+        }
+
+        var bookmarkDescriptor = FetchDescriptor<BookmarkEntity>(
+            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+        )
+        bookmarkDescriptor.fetchLimit = bookmarkLimit
+        let bookmarkEntities = (try? modelContext.fetch(bookmarkDescriptor)) ?? []
+        let bookmarkSignals: [BookmarkSignal] = bookmarkEntities.compactMap { entity in
+            guard let bookName = booksById[entity.bookId] else { return nil }
+            let chapterVerses = getVerses(bookId: entity.bookId, chapter: entity.chapter)
+            let verseText = chapterVerses.first(where: { $0.verseNumber == entity.verse })?.text ?? ""
+            return BookmarkSignal(
+                bookName: bookName,
+                chapter: entity.chapter,
+                verse: entity.verse,
+                verseText: verseText,
+                createdAt: entity.createdAt
+            )
+        }
+
+        return PrayerRelevanceEngine().buildReadingProfile(
+            history: historySignals,
+            bookmarks: bookmarkSignals,
+            now: now
+        )
+    }
+
     // MARK: - Reading position persistence
 
     private struct ReadingPosition: Codable {
@@ -248,6 +297,165 @@ final class BibleRepository: ObservableObject {
         guard let data = UserDefaults.standard.data(forKey: positionKey),
               let pos = try? JSONDecoder().decode(ReadingPosition.self, from: data) else { return nil }
         return (pos.bookId, pos.chapter, pos.verse)
+    }
+
+    // MARK: - Static scripture reference target resolver (no DB required)
+
+    /// Parses single or multi-part Scripture references into ordered contiguous segments:
+    /// - `"Luke 1:26-38"` -> `[Luke 1:26-38]`
+    /// - `"Luke 1:26-28, 38"` -> `[Luke 1:26-28, Luke 1:38]`
+    /// - `"Luke 2:7, 10-11"` -> `[Luke 2:7, Luke 2:10-11]`
+    /// - `"John 19:1; Isaiah 53:4-5"` -> `[John 19:1, Isaiah 53:4-5]`
+    nonisolated static func resolveScriptureSegments(from reference: String) -> [ScriptureTargetSegment] {
+        let normalized = reference
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "–", with: "-")
+            .replacingOccurrences(of: "—", with: "-")
+            // Strip alternate psalm numbering in parentheses like "Psalm 22 (23):1-6" -> "Psalm 22:1-6"
+            .replacingOccurrences(of: #"\s*\(\d+\)"#, with: "", options: .regularExpression)
+        guard !normalized.isEmpty else { return [] }
+
+        var segments: [ScriptureTargetSegment] = []
+        var lastBook: BibleBook?
+        var lastChapter: Int?
+
+        // Split top-level semicolon clauses (e.g. "John 19:1; Isaiah 53:4-5")
+        let semicolonClauses = normalized.split(separator: ";").map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty }
+
+        for clause in semicolonClauses {
+            // Split comma parts (e.g. "Luke 1:26-28, 38" -> ["Luke 1:26-28", "38"])
+            let commaParts = clause.split(separator: ",").map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty }
+
+            for part in commaParts {
+                if let parsed = parseFullClause(part) {
+                    lastBook = parsed.book
+                    lastChapter = parsed.chapter
+                    let verses = parsed.verses.isEmpty ? [1] : parsed.verses
+                    segments.append(ScriptureTargetSegment(
+                        bookId: parsed.book.id,
+                        bookName: parsed.book.name,
+                        chapter: parsed.chapter,
+                        verses: verses
+                    ))
+                } else if let currentBook = lastBook, let chVerse = parseChapterVerseOnly(part, book: currentBook) {
+                    lastChapter = chVerse.chapter
+                    segments.append(ScriptureTargetSegment(
+                        bookId: currentBook.id,
+                        bookName: currentBook.name,
+                        chapter: chVerse.chapter,
+                        verses: chVerse.verses
+                    ))
+                } else if let currentBook = lastBook, let currentChapter = lastChapter,
+                          let verseRange = parseVerseOnly(part) {
+                    segments.append(ScriptureTargetSegment(
+                        bookId: currentBook.id,
+                        bookName: currentBook.name,
+                        chapter: currentChapter,
+                        verses: verseRange
+                    ))
+                }
+            }
+        }
+
+        return segments
+    }
+
+    /// Resolves the first passage target from a reference string.
+    nonisolated static func resolveScriptureTarget(from reference: String) -> (book: BibleBook, chapter: Int, verses: [Int])? {
+        guard let first = resolveScriptureSegments(from: reference).first,
+              let book = allBooks.first(where: { $0.id == first.bookId }) else {
+            return nil
+        }
+        return (book, first.chapter, first.verses)
+    }
+
+    private nonisolated static func parseFullClause(_ text: String) -> (book: BibleBook, chapter: Int, verses: [Int])? {
+        let pattern = #"^((?:[1-3]\s+)?[A-Za-z][A-Za-z\s\.]+?)\s+(\d+)(?::(\d+)[a-z]?(?:\s*-\s*(\d+)[a-z]?)?)?$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let bookRange = Range(match.range(at: 1), in: text),
+              let chapterRange = Range(match.range(at: 2), in: text),
+              let rawChapter = Int(text[chapterRange]) else {
+            return nil
+        }
+
+        let rawBook = String(text[bookRange])
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+            .lowercased()
+
+        let book: BibleBook? = {
+            if rawBook == "psalm" || rawBook == "ps" || rawBook == "psa" {
+                return allBooks.first { $0.name == "Psalms" }
+            }
+            if let exact = allBooks.first(where: {
+                $0.name.lowercased() == rawBook || $0.abbreviation.lowercased() == rawBook
+            }) {
+                return exact
+            }
+            if let resolved = PrayerRelevanceEngine().resolveBookName(fromReference: "\(rawBook) 1") {
+                return allBooks.first { $0.name.caseInsensitiveCompare(resolved) == .orderedSame }
+            }
+            return allBooks.first { $0.name.lowercased().hasPrefix(rawBook) && rawBook.count >= 3 }
+        }()
+
+        guard let matchedBook = book else { return nil }
+        let safeChapter = min(max(rawChapter, 1), matchedBook.chapterCount)
+
+        var verses: [Int] = []
+        if match.range(at: 3).location != NSNotFound,
+           let startRange = Range(match.range(at: 3), in: text),
+           let startVerse = Int(text[startRange]) {
+            if match.range(at: 4).location != NSNotFound,
+               let endRange = Range(match.range(at: 4), in: text),
+               let endVerse = Int(text[endRange]),
+               endVerse >= startVerse {
+                verses = Array(startVerse...min(endVerse, startVerse + 60))
+            } else {
+                verses = [startVerse]
+            }
+        }
+        return (matchedBook, safeChapter, verses)
+    }
+
+    private nonisolated static func parseChapterVerseOnly(_ text: String, book: BibleBook) -> (chapter: Int, verses: [Int])? {
+        let pattern = #"^(\d+):(\d+)[a-z]?(?:\s*-\s*(\d+)[a-z]?)?$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let chRange = Range(match.range(at: 1), in: text),
+              let startRange = Range(match.range(at: 2), in: text),
+              let rawChapter = Int(text[chRange]),
+              let startVerse = Int(text[startRange]) else {
+            return nil
+        }
+        let safeChapter = min(max(rawChapter, 1), book.chapterCount)
+        if match.range(at: 3).location != NSNotFound,
+           let endRange = Range(match.range(at: 3), in: text),
+           let endVerse = Int(text[endRange]),
+           endVerse >= startVerse {
+            return (safeChapter, Array(startVerse...min(endVerse, startVerse + 60)))
+        }
+        return (safeChapter, [startVerse])
+    }
+
+    private nonisolated static func parseVerseOnly(_ text: String) -> [Int]? {
+        let pattern = #"^(\d+)[a-z]?(?:\s*-\s*(\d+)[a-z]?)?$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let startRange = Range(match.range(at: 1), in: text),
+              let startVerse = Int(text[startRange]) else {
+            return nil
+        }
+        if match.range(at: 2).location != NSNotFound,
+           let endRange = Range(match.range(at: 2), in: text),
+           let endVerse = Int(text[endRange]),
+           endVerse >= startVerse {
+            return Array(startVerse...min(endVerse, startVerse + 60))
+        }
+        return [startVerse]
     }
 
     // MARK: - Static book list (fallback / for SearchBibleUseCase)

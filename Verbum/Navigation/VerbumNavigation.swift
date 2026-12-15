@@ -30,6 +30,7 @@ struct VerbumNavigation: View {
     @State private var showCreatePost = false
     @State private var homePath = NavigationPath()
     @State private var biblePath = NavigationPath()
+    @State private var missalPath = NavigationPath()
     @State private var prayerPath = NavigationPath()
     @StateObject private var communityViewModel = CommunityViewModel()
     @StateObject private var missalViewModel = MissalViewModel()
@@ -46,12 +47,14 @@ struct VerbumNavigation: View {
                         onNavigateToBible: { selectedTab = .bible },
                         onContinueReading: { bookId, chapter, verse in
                             guard let book = BibleRepository.allBooks.first(where: { $0.id == bookId }) else { return }
-                            selectedTab = .bible
-                            biblePath.append(VerbumRoute.bibleReaderAt(book, chapter: chapter, verse: verse))
+                            homePath.append(VerbumRoute.bibleReaderAt(book, chapter: chapter, verse: verse))
                         },
                         onNavigateToMissal: { selectedTab = .missal },
                         onNavigateToAiChat: { showAiChat = true },
                         onNavigateToPrayer: { selectedTab = .prayer },
+                        onOpenPrayer: { prayer in
+                            homePath.append(VerbumRoute.prayerDetail(prayer))
+                        },
                         onNavigateToProfile: { homePath.append(VerbumRoute.profile) },
                         onNavigateToCommunity: { selectedTab = .community },
                         onNavigateToCalendar: { homePath.append(VerbumRoute.calendar) }
@@ -68,8 +71,14 @@ struct VerbumNavigation: View {
                 NavigationStack(path: $biblePath) {
                     BibleScreen(onSelectBook: { book, chapter, verse, verses in
                         if let verses = verses, !verses.isEmpty {
-                            // Multiple verses from search
-                            biblePath.append(VerbumRoute.bibleReaderWithVerses(book, initialChapter: chapter ?? 1, verses: verses))
+                            // Group multiple search results into sequential navigable segments, starting at the tapped verse
+                            let segments = ScriptureTargetSegment.from(verses: verses)
+                            let startIndex = segments.firstIndex(where: {
+                                $0.bookId == book.id
+                                    && (chapter == nil || $0.chapter == chapter)
+                                    && (verse == nil || $0.verses.contains(verse ?? -1))
+                            }) ?? 0
+                            biblePath.append(VerbumRoute.bibleReaderPassages(segments, startIndex: startIndex))
                         } else if let chapter = chapter, let verse = verse {
                             biblePath.append(VerbumRoute.bibleReaderAt(book, chapter: chapter, verse: verse))
                         } else {
@@ -85,18 +94,21 @@ struct VerbumNavigation: View {
                 }
                 .tag(VerbumTab.bible)
 
-                NavigationStack {
+                NavigationStack(path: $missalPath) {
                     MissalScreen(
                         viewModel: missalViewModel,
                         onOpenInBible: { book, chapter, verses in
-                            selectedTab = .bible
-                            biblePath.append(VerbumRoute.bibleReaderRange(book, chapter: chapter, verses: verses))
+                            let segments = ScriptureTargetSegment.grouped(book: book, chapter: chapter, verses: verses)
+                            missalPath.append(VerbumRoute.bibleReaderPassages(segments, startIndex: 0))
                         },
                         onReflectWithAI: { prompt in
                             aiInitialPrompt = prompt
                             showAiChat = true
                         }
                     )
+                    .navigationDestination(for: VerbumRoute.self) { route in
+                        routeDestination(route, path: $missalPath)
+                    }
                 }
                 .tabItem {
                     Label(VerbumTab.missal.title, systemImage: VerbumTab.missal.icon)
@@ -173,6 +185,8 @@ struct VerbumNavigation: View {
                 showAiChat = true
             } onBookSwitchNeeded: { newBook, chapter, verses in
                 path.wrappedValue.append(VerbumRoute.bibleReaderRange(newBook, chapter: chapter, verses: verses))
+            } onPassageSwitchNeeded: { allSegments, nextIndex in
+                replaceTopRoute(in: path, with: .bibleReaderPassages(allSegments, startIndex: nextIndex))
             }
         case .bibleReaderAt(let book, let chapter, let verse):
             BibleReaderScreen(book: book, initialChapter: chapter, initialVerse: verse) { context in
@@ -180,6 +194,8 @@ struct VerbumNavigation: View {
                 showAiChat = true
             } onBookSwitchNeeded: { newBook, chapter, verses in
                 path.wrappedValue.append(VerbumRoute.bibleReaderRange(newBook, chapter: chapter, verses: verses))
+            } onPassageSwitchNeeded: { allSegments, nextIndex in
+                replaceTopRoute(in: path, with: .bibleReaderPassages(allSegments, startIndex: nextIndex))
             }
         case .bibleReaderRange(let book, let chapter, let verses):
             BibleReaderScreen(book: book, initialChapter: chapter, initialTargetVerses: verses) { context in
@@ -187,6 +203,25 @@ struct VerbumNavigation: View {
                 showAiChat = true
             } onBookSwitchNeeded: { newBook, chapter, verses in
                 path.wrappedValue.append(VerbumRoute.bibleReaderRange(newBook, chapter: chapter, verses: verses))
+            } onPassageSwitchNeeded: { segments, nextIndex in
+                replaceTopRoute(in: path, with: .bibleReaderPassages(segments, startIndex: nextIndex))
+            }
+        case .bibleReaderPassages(let segments, let startIndex):
+            if let active = segments.indices.contains(startIndex) ? segments[startIndex] : segments.first,
+               let targetBook = BibleRepository.allBooks.first(where: { $0.id == active.bookId }) {
+                BibleReaderScreen(
+                    book: targetBook,
+                    initialChapter: active.chapter,
+                    initialSegments: segments,
+                    initialSegmentIndex: startIndex
+                ) { context in
+                    aiInitialPrompt = context
+                    showAiChat = true
+                } onBookSwitchNeeded: { newBook, chapter, verses in
+                    path.wrappedValue.append(VerbumRoute.bibleReaderRange(newBook, chapter: chapter, verses: verses))
+                } onPassageSwitchNeeded: { allSegments, nextIndex in
+                    replaceTopRoute(in: path, with: .bibleReaderPassages(allSegments, startIndex: nextIndex))
+                }
             }
         case .bibleReaderWithVerses(let book, let initialChapter, let verses):
             BibleReaderScreen(book: book, initialChapter: initialChapter, initialVerses: verses) { context in
@@ -194,9 +229,19 @@ struct VerbumNavigation: View {
                 showAiChat = true
             } onBookSwitchNeeded: { newBook, chapter, targetVerses in
                 path.wrappedValue.append(VerbumRoute.bibleReaderRange(newBook, chapter: chapter, verses: targetVerses))
+            } onPassageSwitchNeeded: { allSegments, nextIndex in
+                replaceTopRoute(in: path, with: .bibleReaderPassages(allSegments, startIndex: nextIndex))
             }
         case .prayerDetail(let prayer):
-            PrayerDetailScreen(prayer: prayer)
+            PrayerDetailScreen(
+                prayer: prayer,
+                onOpenPassages: { segments in
+                    guard !segments.isEmpty else { return }
+                    // Push onto the CURRENT tab's navigation stack so exiting the Bible
+                    // returns directly to this exact Rosary mystery / Novena day.
+                    path.wrappedValue.append(VerbumRoute.bibleReaderPassages(segments, startIndex: 0))
+                }
+            )
         case .aiChat(let prompt):
             AiChatScreen(initialPrompt: prompt)
         case .profile:
@@ -209,9 +254,8 @@ struct VerbumNavigation: View {
                     if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() }
                 },
                 onOpenBookmark: { book, chapter, verse in
-                    if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() }
-                    selectedTab = .bible
-                    biblePath.append(VerbumRoute.bibleReaderAt(book, chapter: chapter, verse: verse))
+                    // Push onto the current stack so exiting the Bible returns directly to Profile Bookmarks.
+                    path.wrappedValue.append(VerbumRoute.bibleReaderAt(book, chapter: chapter, verse: verse))
                 }
             )
         case .calendar:
@@ -226,12 +270,22 @@ struct VerbumNavigation: View {
             })
         }
     }
+
+    /// Replaces the top Bible reader on `path` when stepping across books via Next/Previous passage,
+    /// so exiting the Bible still pops directly back to the screen the user came from (Rosary, Missal, Home, Profile, or Bible Search).
+    private func replaceTopRoute(in path: Binding<NavigationPath>, with route: VerbumRoute) {
+        if !path.wrappedValue.isEmpty {
+            path.wrappedValue.removeLast()
+        }
+        path.wrappedValue.append(route)
+    }
 }
 
 enum VerbumRoute: Hashable {
     case bibleReader(BibleBook)
     case bibleReaderAt(BibleBook, chapter: Int, verse: Int)
     case bibleReaderRange(BibleBook, chapter: Int, verses: [Int])
+    case bibleReaderPassages([ScriptureTargetSegment], startIndex: Int)
     case bibleReaderWithVerses(BibleBook, initialChapter: Int, verses: [Verse])
     case prayerDetail(Prayer)
     case aiChat(String)

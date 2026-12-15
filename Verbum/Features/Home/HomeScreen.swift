@@ -10,6 +10,7 @@ struct HomeScreen: View {
     let onNavigateToMissal: () -> Void
     let onNavigateToAiChat: () -> Void
     let onNavigateToPrayer: () -> Void
+    let onOpenPrayer: (Prayer) -> Void
     let onNavigateToProfile: () -> Void
     let onNavigateToCommunity: () -> Void
     let onNavigateToCalendar: () -> Void
@@ -58,6 +59,7 @@ struct HomeScreen: View {
         }
         .onAppear {
             viewModel.loadContinueReading()
+            viewModel.refreshSuggestedPrayer(season: season)
             viewModel.loadTodaysMass()
         }
     }
@@ -281,30 +283,82 @@ struct HomeScreen: View {
 
     // MARK: - Daily Prayer (compact, shares row with Continue Reading)
     private var dailyPrayerCard: some View {
-        Button(action: onNavigateToPrayer) {
+        let recommendation = viewModel.suggestedPrayer
+        return Button {
+            if let prayer = recommendation?.prayer {
+                onOpenPrayer(prayer)
+            } else {
+                onNavigateToPrayer()
+            }
+        } label: {
             VStack(alignment: .leading, spacing: VerbumSpacing.xs) {
-                ZStack {
-                    Circle()
-                        .fill(colors.primary.opacity(0.12))
-                        .frame(width: 30, height: 30)
-                    Image(systemName: "hands.clap.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(colors.primary)
+                HStack(spacing: 6) {
+                    ZStack {
+                        Circle()
+                            .fill(colors.primary.opacity(0.12))
+                            .frame(width: 30, height: 30)
+                        Image(systemName: recommendation?.prayer.isNovena == true ? "sparkles" : "hands.clap.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(colors.primary)
+                    }
+                    Spacer(minLength: 4)
+                    if let badge = recommendation?.badgeLabel {
+                        Text(badge)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(colors.primary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(colors.primary.opacity(0.1)))
+                    }
                 }
-                Text("PRAYER")
+
+                Text(recommendation?.prayer.isNovena == true ? "SUGGESTED NOVENA" : "SUGGESTED PRAYER")
                     .font(VerbumTypography.labelMedium)
-                    .tracking(1.2)
+                    .tracking(1.1)
                     .foregroundStyle(colors.primary)
-                Text(viewModel.seasonPrayer(season))
-                    .font(ScriptureTypography.verseText)
-                    .lineSpacing(2)
-                    .foregroundStyle(colors.onSurface)
-                    .lineLimit(4)
-                    .multilineTextAlignment(.leading)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+
+                if let recommendation {
+                    Text(recommendation.prayer.title)
+                        .font(VerbumTypography.titleSmall)
+                        .foregroundStyle(colors.onSurface)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    Text(recommendation.prayer.text.replacingOccurrences(of: "\n", with: " "))
+                        .font(ScriptureTypography.verseText)
+                        .lineSpacing(2)
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                } else {
+                    Text(viewModel.seasonPrayer(season))
+                        .font(ScriptureTypography.verseText)
+                        .lineSpacing(2)
+                        .foregroundStyle(colors.onSurface)
+                        .lineLimit(4)
+                        .multilineTextAlignment(.leading)
+                }
+
                 Spacer(minLength: 0)
+
+                HStack(spacing: 4) {
+                    if let reason = recommendation?.primaryReason {
+                        Text(reason)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 2)
+                    Image(systemName: "arrow.right.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(colors.primary.opacity(0.75))
+                }
             }
             .padding(VerbumSpacing.sm + 2)
-            .frame(maxWidth: .infinity, minHeight: 132, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 152, alignment: .topLeading)
             .background(
                 RoundedRectangle(cornerRadius: 18)
                     .fill(colors.surface)
@@ -316,6 +370,7 @@ struct HomeScreen: View {
             )
         }
         .buttonStyle(PressableStyle())
+        .accessibilityLabel(recommendation.map { "Open suggested prayer: \($0.prayer.title)" } ?? "Open daily prayer")
     }
 
     // MARK: - Continue Reading (compact, shares row with Daily Prayer)
@@ -352,7 +407,7 @@ struct HomeScreen: View {
                 }
             }
             .padding(VerbumSpacing.sm + 2)
-            .frame(maxWidth: .infinity, minHeight: 132, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 152, alignment: .topLeading)
             .background(
                 RoundedRectangle(cornerRadius: 18)
                     .fill(colors.surfaceVariant.opacity(0.45))

@@ -117,8 +117,30 @@ final class PrayerEntity {
     var latinText: String?
     var seasonRecommendation: String?
     var orderIndex: Int
+    var themesRaw: String = ""
+    var scriptureBooksRaw: String = ""
+    var novenaDaysJSON: String? = nil
+    var rosaryMysteriesJSON: String? = nil
+    var feastMonth: Int? = nil
+    var feastDay: Int? = nil
+    var source: String? = nil
 
-    init(id: String, title: String, category: String, text: String, latinText: String? = nil, seasonRecommendation: String? = nil, orderIndex: Int = 0) {
+    init(
+        id: String,
+        title: String,
+        category: String,
+        text: String,
+        latinText: String? = nil,
+        seasonRecommendation: String? = nil,
+        orderIndex: Int = 0,
+        themesRaw: String = "",
+        scriptureBooksRaw: String = "",
+        novenaDaysJSON: String? = nil,
+        rosaryMysteriesJSON: String? = nil,
+        feastMonth: Int? = nil,
+        feastDay: Int? = nil,
+        source: String? = nil
+    ) {
         self.id = id
         self.title = title
         self.category = category
@@ -126,6 +148,13 @@ final class PrayerEntity {
         self.latinText = latinText
         self.seasonRecommendation = seasonRecommendation
         self.orderIndex = orderIndex
+        self.themesRaw = themesRaw
+        self.scriptureBooksRaw = scriptureBooksRaw
+        self.novenaDaysJSON = novenaDaysJSON
+        self.rosaryMysteriesJSON = rosaryMysteriesJSON
+        self.feastMonth = feastMonth
+        self.feastDay = feastDay
+        self.source = source
     }
 }
 

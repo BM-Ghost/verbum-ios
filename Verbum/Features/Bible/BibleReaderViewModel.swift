@@ -29,6 +29,9 @@ final class BibleReaderViewModel: ObservableObject {
     @Published var targetChapter: Int? = nil
     @Published var targetVerses: Set<Int> = []
     @Published var targetVerseRange: (start: Int, end: Int)? = nil
+    @Published var focusedTargetVerse: Int? = nil
+    @Published var scrollTriggerCounter: Int = 0
+    @Published var targetSegments: [ScriptureTargetSegment] = []
     @Published var currentTargetIndex: Int = 0
     @Published var targetVerseLocations: [(bookId: Int, bookName: String, chapter: Int, verse: Int)] = []
     @Published var selectedVerseReferences: [BibleCrossReference] = []
@@ -42,6 +45,7 @@ final class BibleReaderViewModel: ObservableObject {
     private var suggestionTask: Task<Void, Never>?
     private var chapterLoadTask: Task<Void, Never>?
     var onBookSwitchNeeded: ((BibleBook, Int, [Int]) -> Void)?
+    var onPassageSwitchNeeded: (([ScriptureTargetSegment], Int) -> Void)?
 
     private enum PreferenceKeys {
         static let themeType = "verbum_reader_theme_type"
@@ -56,14 +60,22 @@ final class BibleReaderViewModel: ObservableObject {
         initialVerse: Int? = nil,
         initialTargetVerses: [Int]? = nil,
         initialVerses: [Verse]? = nil,
+        initialSegments: [ScriptureTargetSegment]? = nil,
+        initialSegmentIndex: Int = 0,
         repository: BibleRepository? = nil
     ) {
         let repo = repository ?? BibleRepository(modelContext: VerbumDatabase.modelContainer.mainContext)
         self.book = book
         self.repository = repo
         self.searchUseCase = SearchBibleUseCase(repository: repo)
-        self.currentChapter = min(max(initialChapter, 1), book.chapterCount)
-        self.currentVerse = initialTargetVerses?.sorted().first ?? initialVerse ?? 1
+        let activeSeg: ScriptureTargetSegment? = {
+            guard let initialSegments, !initialSegments.isEmpty else { return nil }
+            let idx = min(max(initialSegmentIndex, 0), initialSegments.count - 1)
+            return initialSegments[idx]
+        }()
+        let resolvedInitialChapter = activeSeg?.chapter ?? initialChapter
+        self.currentChapter = min(max(resolvedInitialChapter, 1), book.chapterCount)
+        self.currentVerse = activeSeg?.firstVerse ?? initialTargetVerses?.sorted().first ?? initialVerse ?? 1
 
         // Restore saved reader appearance preferences
         let defaults = UserDefaults.standard
@@ -84,7 +96,9 @@ final class BibleReaderViewModel: ObservableObject {
             self.fontSize = CGFloat(savedFontSize)
         }
 
-        if let verses = initialVerses, !verses.isEmpty {
+        if let initialSegments, !initialSegments.isEmpty {
+            setTargetSegments(initialSegments, startIndex: initialSegmentIndex)
+        } else if let verses = initialVerses, !verses.isEmpty {
             setTargetVerses(verses, focusedChapter: self.currentChapter, focusedVerseNumber: initialVerse)
         } else if let verseNumbers = initialTargetVerses, !verseNumbers.isEmpty {
             setTargetVerseNumbers(verseNumbers, inChapter: self.currentChapter)
@@ -441,10 +455,27 @@ final class BibleReaderViewModel: ObservableObject {
         // No-op - highlights persist until book exit
     }
 
-    // MARK: - Navigation between target verses
+    // MARK: - Navigation between target passages / verses
+
+    var activeTargetSegment: ScriptureTargetSegment? {
+        guard targetSegments.indices.contains(currentTargetIndex) else { return nil }
+        return targetSegments[currentTargetIndex]
+    }
+
+    var nextTargetSegment: ScriptureTargetSegment? {
+        let nextIdx = currentTargetIndex + 1
+        guard targetSegments.indices.contains(nextIdx) else { return nil }
+        return targetSegments[nextIdx]
+    }
+
+    var previousTargetSegment: ScriptureTargetSegment? {
+        let prevIdx = currentTargetIndex - 1
+        guard targetSegments.indices.contains(prevIdx) else { return nil }
+        return targetSegments[prevIdx]
+    }
 
     func hasNextTargetVerse() -> Bool {
-        currentTargetIndex < targetVerseLocations.count - 1
+        currentTargetIndex < targetSegments.count - 1
     }
 
     func hasPreviousTargetVerse() -> Bool {
@@ -454,51 +485,80 @@ final class BibleReaderViewModel: ObservableObject {
     func goToNextTargetVerse() {
         guard hasNextTargetVerse() else { return }
         currentTargetIndex += 1
-        let location = targetVerseLocations[currentTargetIndex]
-        navigateToLocation(location)
+        applyActiveSegment()
     }
 
     func goToPreviousTargetVerse() {
         guard hasPreviousTargetVerse() else { return }
         currentTargetIndex -= 1
-        let location = targetVerseLocations[currentTargetIndex]
-        navigateToLocation(location)
+        applyActiveSegment()
     }
 
-    func setTargetVerseNumbers(_ verseNumbers: [Int], inChapter chapter: Int) {
-        let uniqueSorted = Array(Set(verseNumbers)).sorted()
-        guard !uniqueSorted.isEmpty else {
+    func setTargetSegments(_ segments: [ScriptureTargetSegment], startIndex: Int = 0) {
+        guard !segments.isEmpty else {
             clearTargetVerses()
             return
         }
-        targetChapter = chapter
-        targetVerses = Set(uniqueSorted)
-        targetVerseLocations = uniqueSorted.map { (book.id, book.name, chapter, $0) }
-        currentTargetIndex = 0
-        updateContiguousRange(from: targetVerses)
+        targetSegments = segments
+        currentTargetIndex = min(max(startIndex, 0), segments.count - 1)
+        targetVerseLocations = segments.flatMap { seg in
+            seg.verses.map { (seg.bookId, seg.bookName, seg.chapter, $0) }
+        }
+        applyActiveSegment(allowBookSwitch: false)
+    }
+
+    func setTargetVerseNumbers(_ verseNumbers: [Int], inChapter chapter: Int) {
+        let segments = ScriptureTargetSegment.grouped(book: book, chapter: chapter, verses: verseNumbers)
+        setTargetSegments(segments, startIndex: 0)
     }
 
     func setTargetVerses(_ verses: [Verse], focusedChapter: Int? = nil, focusedVerseNumber: Int? = nil) {
-        targetVerseLocations = verses.map { ($0.bookId, $0.bookName, $0.chapter, $0.verseNumber) }
+        guard !verses.isEmpty else {
+            clearTargetVerses()
+            return
+        }
+        let grouped = ScriptureTargetSegment.from(verses: verses)
 
+        let startIndex: Int
         if let focusedChapter, let focusedVerseNumber,
-           let idx = targetVerseLocations.firstIndex(where: {
-               $0.bookId == book.id && $0.chapter == focusedChapter && $0.verse == focusedVerseNumber
+           let idx = grouped.firstIndex(where: {
+               $0.bookId == book.id && $0.chapter == focusedChapter && $0.verses.contains(focusedVerseNumber)
            }) {
-            currentTargetIndex = idx
+            startIndex = idx
         } else {
-            currentTargetIndex = 0
+            startIndex = 0
         }
 
-        // Only highlight verses that belong to this book and the current chapter
-        let currentChapterVerses = Set(
-            verses
-                .filter { $0.bookId == book.id && $0.chapter == currentChapter }
-                .map(\.verseNumber)
-        )
-        targetChapter = currentChapterVerses.isEmpty ? nil : currentChapter
-        targetVerses = currentChapterVerses
-        updateContiguousRange(from: currentChapterVerses)
+        setTargetSegments(grouped, startIndex: startIndex)
+    }
+
+    private func applyActiveSegment(allowBookSwitch: Bool = true) {
+        guard targetSegments.indices.contains(currentTargetIndex) else { return }
+        let segment = targetSegments[currentTargetIndex]
+
+        if segment.bookId != book.id {
+            if allowBookSwitch {
+                if let onPassageSwitchNeeded {
+                    onPassageSwitchNeeded(targetSegments, currentTargetIndex)
+                } else if let targetBook = BibleRepository.allBooks.first(where: { $0.id == segment.bookId }) {
+                    onBookSwitchNeeded?(targetBook, segment.chapter, segment.verses)
+                }
+            }
+            return
+        }
+
+        if segment.chapter != currentChapter {
+            currentChapter = min(max(segment.chapter, 1), book.chapterCount)
+            loadChapter()
+        }
+
+        let verseSet = Set(segment.verses)
+        targetChapter = segment.chapter
+        targetVerses = verseSet
+        focusedTargetVerse = segment.firstVerse
+        currentVerse = segment.firstVerse
+        updateContiguousRange(from: verseSet)
+        scrollTriggerCounter &+= 1
     }
 
     private func updateContiguousRange(from verses: Set<Int>) {
@@ -518,6 +578,8 @@ final class BibleReaderViewModel: ObservableObject {
         targetChapter = nil
         targetVerses = []
         targetVerseRange = nil
+        focusedTargetVerse = nil
+        targetSegments = []
         targetVerseLocations = []
         currentTargetIndex = 0
     }
@@ -526,35 +588,25 @@ final class BibleReaderViewModel: ObservableObject {
 
     private func navigateTo(_ verse: Verse) {
         setTargetVerses([verse])
-        navigateToLocation((verse.bookId, verse.bookName, verse.chapter, verse.verseNumber))
+        if verse.bookId != book.id {
+            applyActiveSegment(allowBookSwitch: true)
+        }
     }
 
     private func navigateToLocation(_ location: (bookId: Int, bookName: String, chapter: Int, verse: Int)) {
-        // Check if we need to switch books
-        if location.bookId != book.id {
-            if let targetBook = BibleRepository.allBooks.first(where: { $0.id == location.bookId }) {
-                let sameChapterVerses = targetVerseLocations
-                    .filter { $0.bookId == location.bookId && $0.chapter == location.chapter }
-                    .map(\.verse)
-                let versesToHighlight = sameChapterVerses.isEmpty ? [location.verse] : sameChapterVerses
-                onBookSwitchNeeded?(targetBook, location.chapter, versesToHighlight)
-            }
+        if let idx = targetSegments.firstIndex(where: {
+            $0.bookId == location.bookId && $0.chapter == location.chapter && $0.verses.contains(location.verse)
+        }) {
+            currentTargetIndex = idx
+            applyActiveSegment(allowBookSwitch: true)
             return
         }
-
-        // Same book, update chapter if needed and highlight all target verses in that chapter
-        if location.chapter != currentChapter {
-            currentChapter = location.chapter
-            loadChapter()
+        if location.bookId != book.id,
+           let targetBook = BibleRepository.allBooks.first(where: { $0.id == location.bookId }) {
+            onBookSwitchNeeded?(targetBook, location.chapter, [location.verse])
+            return
         }
-        let versesInChapter = Set(
-            targetVerseLocations
-                .filter { $0.chapter == location.chapter && $0.bookId == book.id }
-                .map(\.verse)
-        )
-        targetChapter = location.chapter
-        targetVerses = versesInChapter.isEmpty ? [location.verse] : versesInChapter
-        updateContiguousRange(from: targetVerses)
+        setTargetVerseNumbers([location.verse], inChapter: location.chapter)
     }
 
     private func clearSearch() {
